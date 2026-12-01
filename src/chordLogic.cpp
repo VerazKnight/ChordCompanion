@@ -22,8 +22,21 @@ struct ChordType {
 };
 
 
+// Each row: suffix written after the root, display name, and the semitones above the root.
+// Row order is the priority when two readings are otherwise equally good.
 const ChordType CHORD_TYPES[] = {
+    // Triads
     {"", "Major triad", mask({0, 4, 7})},
+
+    // Seventh chords (4 notes)
+    {"maj7",   "Major 7th",           mask({0, 4, 7, 11})},
+    {"7",      "Dominant 7th",        mask({0, 4, 7, 10})},
+    {"m7",     "Minor 7th",           mask({0, 3, 7, 10})},
+    {"mMaj7",  "Minor-major 7th",     mask({0, 3, 7, 11})},
+    {"m7b5",   "Half-diminished 7th", mask({0, 3, 6, 10})},
+    {"dim7",   "Diminished 7th",      mask({0, 3, 6, 9})},
+    {"7#5",    "Augmented 7th",       mask({0, 4, 8, 10})},
+    {"maj7#5", "Augmented major 7th", mask({0, 4, 8, 11})},
 };
 
 const char* const NOTE_NAMES[12] = {
@@ -118,7 +131,8 @@ ChordAnalysis ChordLogic::analyze(std::span<const int> midiKeys) const {
         const bool aInv = a.root != bass;
         const bool bInv = b.root != bass;
         if (aInv != bInv) return !aInv;
-        return a.shape->priority < b.shape->priority;
+        if (a.shape->priority != b.shape->priority) return a.shape->priority < b.shape->priority;
+        return a.root < b.root; // symmetric chords (dim7) match several roots: lowest root first
     });
 
     if (candidates.empty()) {
