@@ -39,6 +39,7 @@ const ChordType CHORD_TYPES[] = {
     {"maj7#5", "Augmented major 7th", mask({0, 4, 8, 11})},
 };
 
+
 const char* const NOTE_NAMES[12] = {
     "C", "Db", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"
 };
