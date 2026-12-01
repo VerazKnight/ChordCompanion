@@ -366,7 +366,7 @@ std::unordered_set<int> UI::update(std::unordered_set<int> pressedKeys) {
         if (ImGui::IsKeyPressed(ImGuiKey_F11, false)) {
             wantFullscreenToggle = true;
         }
-        if (ImGui::IsKeyPressed(ImGuiKey_B, false)) {
+        if (ImGui::IsKeyPressed(ImGuiKey_B, false) && input.computerKeys.empty()) {
             bigKeyboard = !bigKeyboard;
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
@@ -1318,6 +1318,7 @@ void UI::drawSuggestionBox(ImVec2 size) {
                             (session.selectedSuggestion < 0 && i == 0);
             if (ImGui::Selectable(label.c_str(), selected)) {
                 session.selectedSuggestion = static_cast<int>(i);
+                session.clearPractice();  // clicking an idea shows that idea on the piano
             }
         }
 

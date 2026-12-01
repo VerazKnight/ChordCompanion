@@ -132,6 +132,8 @@ public:
     int practiceMood = 0;                   // 0 hint, 1 happy, 2 oops (friendly)
     double practiceTime = 0.0;
     bool movedOn = false;                   // the UI should follow the played chord again
+    int ideasPickRoot = -1;                 // the chord the ideas were last built from
+    int ideasPickType = -1;
 
     // Called every frame with everything that is pressed right now.
     void update(const std::unordered_set<int>& pressed, double now, bool learnerMode,
@@ -191,6 +193,27 @@ public:
             noticeVisible = false;  // the note fades by itself
         }
 
+        // The ideas follow the chord the player chose with Show or the Chord helper.
+        // When that chord changes, the ideas change with it. Playing something else
+        // is fine too: the ideas then follow what was played, as always.
+        if (learnerMode && highlightType >= 0) {
+            int root = highlightRootPc;
+            if (root < 0 && !pressed.empty()) {
+                root = CT::pitchClass(CT::lowestNote(pressed));
+            }
+            if (root < 0 && !history.empty()) {
+                root = history.back().rootPc;
+            }
+            if (root >= 0 && (root != ideasPickRoot || highlightType != ideasPickType)) {
+                ideasPickRoot = root;
+                ideasPickType = highlightType;
+                ideasFromChoice(root, highlightType);
+            }
+        } else {
+            ideasPickRoot = -1;
+            ideasPickType = -1;
+        }
+
         // Learner mode only: ideas after a pause (if on) or when asked for.
         if (learnerMode && !suggestionsVisible) {
             bool byPause = autoSuggest && hasPlayed && pausedFor >= idleSeconds;
@@ -221,6 +244,19 @@ public:
                       CT::inversionName(inversion) + ". Take your time!";
         practiceMood = 0;
         practiceTime = now;
+    }
+
+    // The player chose a chord with Show: the ideas follow that chord, so
+    // "what comes next" always matches what they are looking at.
+    void ideasFromChoice(int rootPc, int typeIndex) {
+        std::vector<CT::PlayedChord> pick = {CT::PlayedChord{rootPc, typeIndex}};
+        int key = CT::detectKey(pick);
+        ideasKeyPc = ideasKeyFor(key, pick.back());
+        bridgeText.clear();
+        suggestions = CT::suggestNext(ideasKeyPc, rootPc, typeIndex);
+        suggestionsVisible = true;
+        selectedSuggestion = -1;
+        feedback.clear();
     }
 
     void clearPractice() {
