@@ -11,6 +11,13 @@ add_executable(unit_tests
     ui_test.cpp
     uiComponent_test.cpp
     chordProgression_test.cpp
+    pitch_test.cpp
+    chordDatabase_test.cpp
+    keyAnalysis_test.cpp
+    chordSession_test.cpp
+    quiz_test.cpp
+    quizHistory_test.cpp
+    midiDevices_test.cpp
 )
 
 target_link_libraries(unit_tests PRIVATE
