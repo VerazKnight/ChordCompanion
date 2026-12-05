@@ -1,7 +1,7 @@
 // Tests for the fixed two-octave layout used by UI, without a window.
 #include <gtest/gtest.h>
 
-#include "pianoLayout.hpp"
+#include "ui/pianoLayout.hpp"
 
 #include <vector>
 

@@ -53,14 +53,38 @@ find_package(OpenGL REQUIRED)
 
 find_package(FluidSynth CONFIG REQUIRED)
 
+find_package(SQLiteCpp CONFIG REQUIRED)
+
 set(IMGUI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src/ext/imgui")
 
 add_library(app_core
-    src/mainApp.cpp
-    src/ui.cpp
-    src/pianoKeyboard.cpp
-    src/pianoSound.cpp
-    src/chordLogic.cpp
+    # app: startup and the main loop
+    src/app/mainApp.cpp
+
+    # keyboard: MIDI input and piano sound
+    src/keyboard/midiDevices.cpp
+    src/keyboard/pianoKeyboard.cpp
+    src/keyboard/pianoSound.cpp
+
+    # ui: the window (ImGui), piano drawing and mouse/computer-key input
+    src/ui/ui.cpp
+
+    # theory: notes, chords, keys and "what next" ideas
+    src/theory/pitch.cpp
+    src/theory/chordLibrary.cpp
+    src/theory/chordLogic.cpp
+    src/theory/keyAnalysis.cpp
+    src/theory/suggestions.cpp
+
+    # learning: free play session, practice and quizzes
+    src/learning/chordSession.cpp
+    src/learning/practice.cpp
+    src/learning/quiz.cpp
+
+    # storage: the SQLite databases and where they live
+    src/storage/appPaths.cpp
+    src/storage/chordDatabase.cpp
+    src/storage/quizHistory.cpp
 )
 
 set(SOUNDFONT_FILE
@@ -91,6 +115,28 @@ add_custom_command(
 
 target_sources(app_core PRIVATE "${SOUNDFONT_HEADER}")
 
+# resources/chords.sql (the chords.db schema and built-in chord types) is
+# embedded so the app can create chords.db wherever it runs.
+set(CHORDS_SQL_FILE "${CMAKE_CURRENT_SOURCE_DIR}/resources/chords.sql")
+set(EMBED_TEXT_SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedTextFile.cmake")
+set(CHORDS_SQL_HEADER "${GENERATED_INCLUDE_DIR}/chords_seed_sql.h")
+
+add_custom_command(
+    OUTPUT "${CHORDS_SQL_HEADER}"
+    COMMAND "${CMAKE_COMMAND}"
+        "-DINPUT_FILE=${CHORDS_SQL_FILE}"
+        "-DOUTPUT_FILE=${CHORDS_SQL_HEADER}"
+        "-DVARIABLE_NAME=chords_seed_sql"
+        -P "${EMBED_TEXT_SCRIPT}"
+    DEPENDS
+        "${CHORDS_SQL_FILE}"
+        "${EMBED_TEXT_SCRIPT}"
+    COMMENT "Embedding chords.sql"
+    VERBATIM
+)
+
+target_sources(app_core PRIVATE "${CHORDS_SQL_HEADER}")
+
 target_include_directories(app_core PRIVATE
     "${GENERATED_INCLUDE_DIR}"
     "${IMGUI_DIR}"
@@ -104,10 +150,11 @@ target_link_libraries(app_core PUBLIC
     OpenGL::GL
     rtmidi
     FluidSynth::libfluidsynth
+    SQLiteCpp
 )
 
 add_executable(ChordCompanion 
-    src/main.cpp
+    src/app/main.cpp
     
     "${IMGUI_DIR}/imgui.cpp"
     "${IMGUI_DIR}/imgui_demo.cpp"

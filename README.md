@@ -50,3 +50,16 @@ cmake --build build --target check --parallel 2
 
 The `check` target rebuilds the tests before running them, prints diagnostic
 output for failures, and returns a nonzero exit code if a test fails.
+
+## Data files
+
+ChordCompanion keeps two SQLite databases (via SQLiteCpp)
+in a per-user data folder:
+
+| OS      | Folder                                            |
+|---------|---------------------------------------------------|
+| Linux   | `$XDG_DATA_HOME/ChordCompanion` (default `~/.local/share/ChordCompanion`) |
+| macOS   | `~/Library/Application Support/ChordCompanion`   |
+| Windows | `%APPDATA%\ChordCompanion`                        |
+
+Set `CHORDCOMPANION_DATA_DIR` to use a different folder.

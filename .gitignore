@@ -67,3 +67,9 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# SQLite databases (created at runtime in the user data folder)
+*.db
+*.db-journal
+*.db-wal
+*.db-shm

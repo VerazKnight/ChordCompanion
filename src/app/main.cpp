@@ -1,4 +1,4 @@
-#include "mainApp.hpp"
+#include "app/mainApp.hpp"
 
 #include <cstdio>
 #include <exception>

@@ -14,7 +14,8 @@
 
 #include <gtest/gtest.h>
 
-#include "chordLogic.hpp"
+#include "theory/chordLogic.hpp"
+#include "testSupport.hpp"
 
 #include <unordered_set>
 
@@ -24,12 +25,18 @@ namespace {
 using Keys = std::unordered_set<int>;
 using Status = ChordAnalysis::Status;
 
+// ChordLogic is built from the chord types in chords.db. Tests use the
+// built-in ones (major, minor, diminished, augmented) from an in-memory copy.
+ChordLogic makeLogic() {
+    return ChordLogic(builtinChords());
+}
+
 // ---------------------------------------------------------------------------
 // Edge cases: nothing, or one note, held.
 // ---------------------------------------------------------------------------
 
 TEST(ChordLogic, NoKeysHeldIsEmpty) {
-    ChordLogic logic;
+    const ChordLogic logic = makeLogic();
 
     // With no keys down there is nothing to analyze: status Empty, empty label.
     EXPECT_EQ(logic.analyze(Keys{}).status, Status::Empty);
@@ -37,7 +44,7 @@ TEST(ChordLogic, NoKeysHeldIsEmpty) {
 }
 
 TEST(ChordLogic, SingleNoteIgnoresOctave) {
-    ChordLogic logic;
+    const ChordLogic logic = makeLogic();
 
     // One key is not a chord, but the app still shows its note name.
     EXPECT_EQ(logic.analyze(Keys{60}).status, Status::SingleNote);
@@ -49,11 +56,11 @@ TEST(ChordLogic, SingleNoteIgnoresOctave) {
 }
 
 // ---------------------------------------------------------------------------
-// The one chord currently in the table: the major triad (0, 4, 7).
+// The major triad (0, 4, 7).
 // ---------------------------------------------------------------------------
 
 TEST(ChordLogic, MajorTriadIsRecognizedOnAnyRootAndOctave) {
-    ChordLogic logic;
+    const ChordLogic logic = makeLogic();
 
     // C4, E4, G4 -> C major.
     EXPECT_EQ(logic.identifyChord(Keys{60, 64, 67}), "C");
@@ -72,12 +79,12 @@ TEST(ChordLogic, MajorTriadIsRecognizedOnAnyRootAndOctave) {
     const ChordAnalysis analysis = logic.analyze(Keys{60, 64, 67});
     EXPECT_EQ(analysis.status, Status::Recognized);
     ASSERT_EQ(analysis.matches.size(), 1u); // exactly one reading for this chord
-    EXPECT_EQ(analysis.matches.front().typeName, "Major triad");
-    EXPECT_FALSE(analysis.matches.front().inversion); // C is the lowest note
+    EXPECT_EQ(analysis.matches.front().typeName, "Major");
+    EXPECT_EQ(analysis.matches.front().inversion, 0); // C is the lowest note: root position
 }
 
 TEST(ChordLogic, InversionsNameTheLowestNoteAsBass) {
-    ChordLogic logic;
+    const ChordLogic logic = makeLogic();
 
     // C major with E at the bottom (E4, G4, C5) is "first inversion". It is still
     // a C chord, written C/E ("C over E").
@@ -89,31 +96,31 @@ TEST(ChordLogic, InversionsNameTheLowestNoteAsBass) {
     // The detailed result records which note is the root and which is the bass.
     const ChordAnalysis analysis = logic.analyze(Keys{64, 67, 72});
     ASSERT_EQ(analysis.matches.size(), 1u);
-    EXPECT_TRUE(analysis.matches.front().inversion);
+    EXPECT_EQ(analysis.matches.front().inversion, 1); // the 3rd (E) is lowest: 1st inversion
     EXPECT_EQ(analysis.matches.front().root, 0); // C
     EXPECT_EQ(analysis.matches.front().bass, 4); // E
 }
 
 // ---------------------------------------------------------------------------
-// Things that should NOT be called a major triad.
+// Things that should NOT be given a chord name.
 // ---------------------------------------------------------------------------
 
 TEST(ChordLogic, UnknownCombinationIsUnnamedNotWrong) {
-    ChordLogic logic;
+    const ChordLogic logic = makeLogic();
 
-    // C minor (C, Eb, G) is a real chord but it is not in the table yet. The app
-    // should say it does not know it rather than guess a wrong name.
-    const ChordAnalysis analysis = logic.analyze(Keys{60, 63, 67});
+    // C, C#, D side by side is not a chord in the table. The app should say it
+    // does not know it rather than guess a wrong name.
+    const ChordAnalysis analysis = logic.analyze(Keys{60, 61, 62});
     EXPECT_EQ(analysis.status, Status::Unnamed);
     EXPECT_TRUE(analysis.matches.empty());
 
     // The fallback label lists the notes as semitones above the lowest note:
-    // Eb is 3 above C and G is 7 above C.
-    EXPECT_EQ(analysis.label, "C (unnamed: +3 +7)");
+    // C# is 1 above C and D is 2 above C.
+    EXPECT_EQ(analysis.label, "C (unnamed: +1 +2)");
 }
 
 TEST(ChordLogic, MoreThanFourDistinctNotesIsTooMany) {
-    ChordLogic logic;
+    const ChordLogic logic = makeLogic();
 
     // C, D, E, G, A = five different notes, over the 4-note limit.
     const ChordAnalysis analysis = logic.analyze(Keys{60, 62, 64, 67, 69});
@@ -136,7 +143,7 @@ TEST(ChordLogic, NoteNamesIncludeOctaveWhereRequested) {
 }
 
 TEST(ChordLogic, ChordPitchClassesListNotesFromTheRoot) {
-    ChordLogic logic;
+    const ChordLogic logic = makeLogic();
 
     // "" is the suffix for a major triad. Starting on C: C, E, G = 0, 4, 7.
     EXPECT_EQ(logic.chordPitchClasses(0, ""), (std::vector<int>{0, 4, 7}));
@@ -146,6 +153,126 @@ TEST(ChordLogic, ChordPitchClassesListNotesFromTheRoot) {
 
     // A suffix that is not in the table gives an empty list.
     EXPECT_TRUE(logic.chordPitchClasses(0, "nonsense").empty());
+}
+
+// ---------------------------------------------------------------------------
+// All built-in chord types, and inversions as numbers.
+// ---------------------------------------------------------------------------
+
+TEST(ChordLogic, EveryBuiltInTriadTypeIsRecognized) {
+    const ChordLogic logic = makeLogic();
+
+    EXPECT_EQ(logic.identifyChord(Keys{60, 63, 67}), "Cm");   // C Eb G
+    EXPECT_EQ(logic.identifyChord(Keys{71, 74, 77}), "Bdim"); // B D F
+    EXPECT_EQ(logic.identifyChord(Keys{60, 64, 68}), "Caug"); // C E G#
+}
+
+TEST(ChordLogic, InversionNumberSaysWhichChordToneIsLowest) {
+    const ChordLogic logic = makeLogic();
+
+    // A minor: A C E. With E lowest it is the 2nd inversion, written Am/E.
+    const ChordAnalysis analysis = logic.analyze(Keys{64, 69, 72});
+    ASSERT_EQ(analysis.status, Status::Recognized);
+    EXPECT_EQ(analysis.label, "Am/E");
+    EXPECT_EQ(analysis.matches.front().inversion, 2);
+}
+
+TEST(ChordLogic, SymmetricChordPrefersTheLowestNoteAsRoot) {
+    const ChordLogic logic = makeLogic();
+
+    // C E G# is also E aug and Ab aug. The lowest note wins as the root, but
+    // the other readings are still listed so a quiz can accept them.
+    const ChordAnalysis analysis = logic.analyze(Keys{60, 64, 68});
+    ASSERT_EQ(analysis.matches.size(), 3u);
+    EXPECT_EQ(analysis.matches.front().root, 0);
+    EXPECT_EQ(analysis.matches.front().inversion, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Names: every semitone has one fixed name (flats, except F#).
+// ---------------------------------------------------------------------------
+
+TEST(ChordNames, EachSemitoneHasOneName) {
+    const ChordLogic logic = makeLogic();
+
+    // Pitch class 1 is always Db and 3 is always Eb, whatever the chord.
+    EXPECT_EQ(logic.identifyChord(Keys{61, 64, 68}), "Dbm");  // Db E Ab
+    EXPECT_EQ(logic.identifyChord(Keys{63, 67, 70}), "Eb");   // Eb G Bb
+    EXPECT_EQ(logic.identifyChord(Keys{66, 70, 73}), "F#");   // F# Bb Db
+}
+
+TEST(ChordNames, SlashBassUsesTheSameNames) {
+    const ChordLogic logic = makeLogic();
+
+    EXPECT_EQ(logic.identifyChord(Keys{67, 70, 75}), "Eb/G");
+    EXPECT_EQ(logic.identifyChord(Keys{60, 63, 68}), "Ab/C");
+    EXPECT_EQ(logic.identifyChord(Keys{63, 66, 71}), "B/Eb");
+}
+
+TEST(ChordNames, NotesAreNamedWithOctaves) {
+    EXPECT_EQ(ChordLogic::describeNotes({63, 67, 70}), "Eb4 G4 Bb4");
+    EXPECT_EQ(ChordLogic::describeNotes({}), "");
+}
+
+TEST(ChordNames, FullNamesAndSymbols) {
+    const ChordLogic logic = makeLogic();
+    const int minor = typeOf(logic, "m");
+
+    EXPECT_EQ(logic.chordName({9, minor}), "A Minor");
+    EXPECT_EQ(logic.chordSymbol({9, minor}, 2), "Am/E");
+    EXPECT_EQ(logic.describe({9, minor}, 1), "A Minor, 1st inversion");
+}
+
+// ---------------------------------------------------------------------------
+// Voicings and possible chords.
+// ---------------------------------------------------------------------------
+
+TEST(ChordLogic, ChordNotesStackInversionsUpward) {
+    const ChordLogic logic = makeLogic();
+    const int major = typeOf(logic, "");
+
+    EXPECT_EQ(logic.chordNotes({0, major}, 0), (std::vector<int>{60, 64, 67})); // C4 E4 G4
+    EXPECT_EQ(logic.chordNotes({0, major}, 1), (std::vector<int>{64, 67, 72})); // E4 G4 C5
+    EXPECT_EQ(logic.chordNotes({0, major}, 2), (std::vector<int>{67, 72, 76})); // G4 C5 E5
+    // B major in 2nd inversion would reach D#6, so it moves down an octave.
+    EXPECT_EQ(logic.chordNotes({11, major}, 2), (std::vector<int>{66, 71, 75}));
+}
+
+TEST(ChordLogic, PossibleChordsNarrowAsNotesAreAdded) {
+    const ChordLogic logic = makeLogic();
+
+    // With only C pressed every C chord is still possible.
+    for (const ChordCandidate& c : logic.possibleChords(Keys{60})) {
+        EXPECT_TRUE(c.possible);
+    }
+
+    // Adding E rules out C minor and C diminished (they need Eb).
+    const auto candidates = logic.possibleChords(Keys{60, 64});
+    const ChordCandidate& minor = candidates[static_cast<std::size_t>(typeOf(logic, "m"))];
+    EXPECT_FALSE(minor.possible);
+    ASSERT_EQ(minor.extraNames.size(), 1u);
+    EXPECT_EQ(minor.extraNames.front(), "E");
+
+    const ChordCandidate& major = candidates[static_cast<std::size_t>(typeOf(logic, ""))];
+    EXPECT_TRUE(major.possible);
+    EXPECT_EQ(major.missingNames, (std::vector<std::string>{"G"}));
+}
+
+TEST(ChordNames, FiguredBassShowsTheInversion) {
+    // Triads: nothing for root position, 6 for 1st, 6 over 4 for 2nd.
+    EXPECT_EQ(ChordLogic::figuredBass(3, 0), "");
+    EXPECT_EQ(ChordLogic::figuredBass(3, 1), "6");
+    EXPECT_EQ(ChordLogic::figuredBass(3, 2), "64");
+
+    // Seventh chords (once chords.db has them): 6/5, 4/3, 4/2.
+    EXPECT_EQ(ChordLogic::figuredBass(4, 0), "");
+    EXPECT_EQ(ChordLogic::figuredBass(4, 1), "65");
+    EXPECT_EQ(ChordLogic::figuredBass(4, 2), "43");
+    EXPECT_EQ(ChordLogic::figuredBass(4, 3), "42");
+
+    // No standard figure: nothing.
+    EXPECT_EQ(ChordLogic::figuredBass(3, 3), "");
+    EXPECT_EQ(ChordLogic::figuredBass(5, 1), "");
 }
 
 } // namespace

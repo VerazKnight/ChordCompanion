@@ -6,23 +6,38 @@
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
 
-#include "chordTheory.hpp"
+#include "keyboard/midiDevices.hpp"
+#include "learning/chordEngine.hpp"
+#include "storage/quizHistory.hpp"
+#include "ui/pianoInput.hpp"
+
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
+// The window. The UI draws the state of a ChordEngine and forwards button
+// presses to it; it does no music theory of its own.
 class UI {
 public:
     static void GlfwErrorCallback(int error, const char* description);
     void setup();
 
-    // Draw combined notes, but return only notes owned by mouse/computer input.
-    std::unordered_set<int> update(std::unordered_set<int> pressedKeys = {});
-    void setChordLabel(std::string newLabel);
+    // The chord engine to draw. Must be called before update().
+    void attach(ChordEngine& chordEngine);
+    // Quiz history shown in the progress card.
+    void setProgress(ProgressReport report);
 
-    // ---- Added for the UI work (small additions to the original header) ----
-    // Text for the "MIDI INPUT" box. connected = true shows it in green.
-    void setConnectionStatus(std::string newStatus, bool connected);
+    // Draw one frame. pressedKeys are the keys held on the keyboard
+    // (PianoKeyboard). Returns only the notes held with the mouse or the
+    // computer keyboard.
+    std::unordered_set<int> update(std::unordered_set<int> pressedKeys = {});
+
+    // What the "MIDI INPUT" box shows: the keyboards that are plugged in and
+    // which one is connected.
+    void setMidiStatus(MidiStatus status);
+    // The keyboard the player picked (or Disconnect), once.
+    std::optional<MidiRequest> takeMidiRequest();
     // True once the window has been closed (the main loop should stop).
     bool shouldClose() const;
     // Closes the window and cleans up ImGui and GLFW.
@@ -37,20 +52,23 @@ public:
 
 private:
     // Learner: colors, ideas and teaching boxes.  Player: just the piano.
+    // Quiz: play the chord that is asked for.
     // Unset: the user has not chosen yet, the question is shown.
-    enum class Mode { Unset, Learner, Player };
+    enum class Mode { Unset, Learner, Player, Quiz };
 
     bool setup_glfw(const char* &glslVersion, GLFWwindow* &window);
 
-    // Work out chords, key and ideas from the pressed keys.
     void updateComputerKeys();
-    void updateAnalysis(const std::unordered_set<int>& pressedKeys);
-    void buildSuggestions();
-    std::string makeFeedback(int oldKeyPc, const ChordTheory::IdentifiedChord& played) const;
     void computeGlow(const std::unordered_set<int>& pressedKeys);
     void changeMode(Mode newMode);
 
+    // Shortcuts to the engine.
+    const ChordLogic& logic() const { return engine->logic; }
+    ChordSession& session() const { return engine->session; }
+    Quiz& quiz() const { return engine->quiz; }
+
     void drawHeader();
+    void drawNotice();
     void drawChordStrip(const std::unordered_set<int>& pressedKeys, ImVec2 size);
     void toggleFullscreen();
     std::string displayLabel() const;
@@ -63,11 +81,16 @@ private:
     void drawChordHelperBox(const std::unordered_set<int>& pressedKeys, ImVec2 size);
     void drawSuggestionBox(ImVec2 size);
     void drawInversionBox(ImVec2 size);
+    void drawQuizPromptBox(ImVec2 size);
+    void drawQuizControlsBox(ImVec2 size);
+    void drawProgressBox(ImVec2 size);
+
+    ChordEngine* engine = nullptr;
+    ProgressReport progress;
 
     GLFWwindow* window = nullptr;
-    std::string chordLabel = "--";
-    std::string connectionStatus = "No MIDI device connected";
-    bool connected = false;
+    MidiStatus midi;
+    std::optional<MidiRequest> midiRequest;
 
     Mode mode = Mode::Unset;
 
@@ -78,39 +101,13 @@ private:
     bool wantFullscreenToggle = false;
     int windowedX = 100, windowedY = 100, windowedW = 1280, windowedH = 880;
 
-    // Keys held with the mouse (held + latched) and with the computer keyboard.
-    std::unordered_set<int> mouseKeys;
-    std::unordered_set<int> mouseLatched;   // Shift + click keys
-    std::unordered_set<int> computerKeys;
-    int octaveShift = 0;              // 0 = A is C4, 12 = A is C5 (Z / X keys)
+    // Mouse and computer keyboard keys (see pianoInput.hpp).
+    PianoInput::State input;
 
-    // ---- learning features ----
-    double idleSeconds = 5.0;
-    double lastChangeTime = 0.0;      // when the pressed keys last changed
-    double pausedFor = 0.0;           // seconds since then
-    bool hasPlayed = false;           // has anything been pressed yet?
-    bool autoSuggest = true;          // show ideas after a pause
+    // ---- learning features (view settings only; state is in the session) ----
+    bool showNoteNames = true;        // note names on every key
     bool showDots = true;             // show the colored dots
-    std::unordered_set<int> lastPressed;
-
-    ChordTheory::IdentifiedChord currentChord;        // chord held right now
-    std::vector<ChordTheory::PlayedChord> history;    // last chords played
-    int keyPc = -1;                                   // detected key, -1 = none
-
-    // Ideas stay on screen until the player plays a new chord. Playing
-    // something else is always fine.
-    bool suggestionsVisible = false;
-    bool suggestRequested = false;    // the player pressed "Show ideas now"
-    bool suggestedByPause = false;
-    std::vector<ChordTheory::Suggestion> suggestions;
-    std::string bridgeText;           // note about an outside chord
-    std::string feedback;             // friendly reply to the chord just played
-    int selectedSuggestion = -1;
-
-    // The "Highlight chord" dropdowns. highlightType -1 means None.
-    int highlightType = -1;
-    int highlightInversion = 0;
-    int highlightRootPc = -1;         // -1 = use the pressed note's name
+    double pendingIdleSeconds = -1.0; // setIdleSeconds() before attach()
 
     // The inversion box example: -1 = follow what the player plays.
     int exampleRootPc = -1;
@@ -118,4 +115,9 @@ private:
 
     std::vector<int> glowNotes;       // piano keys drawn with a yellow glow
     std::string glowCaption;
+
+    // ---- quiz settings ----
+    int quizLength = 10;
+    bool quizInversions = true;
+    int quizKeyChoice = 0;            // 0 = random, 1-12 = C ... B
 };

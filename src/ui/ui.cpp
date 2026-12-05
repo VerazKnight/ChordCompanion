@@ -1,14 +1,22 @@
-#include "ui.hpp"
-#include "pianoLayout.hpp"
+#include "ui/ui.hpp"
+#include "theory/pitch.hpp"
+#include "ui/pianoLayout.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cfloat>
 #include <cstdio>
 #include <map>
+#include <set>
+#include <stdexcept>
 #include <utility>
 
-namespace CT = ChordTheory;
+// On a Mac, taking over the whole monitor leaves a stretched, blurry picture
+// when the player leaves fullscreen. So there the "Fullscreen" button just
+// maximizes the window and restores it, which is reliable.
+#if defined(__APPLE__) || defined(CHORD_USE_MAXIMIZE)
+#define CHORD_MAXIMIZE_INSTEAD 1
+#endif
 
 // ------------------------------------------------------------------ palette
 // One small set of colors used everywhere, so the whole window looks alike.
@@ -22,6 +30,7 @@ static const ImU32 COLOR_ACCENT = IM_COL32(96, 165, 250, 255);
 static const ImU32 COLOR_GOLD = IM_COL32(250, 204, 21, 255);
 static const ImU32 COLOR_GREEN = IM_COL32(74, 222, 128, 255);
 static const ImU32 COLOR_AMBER = IM_COL32(251, 191, 36, 255);
+static const ImU32 COLOR_RED = IM_COL32(248, 113, 113, 255);
 static const ImU32 COLOR_DARK_TEXT = IM_COL32(15, 18, 28, 255);
 
 // Piano keys.
@@ -39,15 +48,24 @@ static const ImU32 KEY_EDGE = IM_COL32(150, 157, 175, 255);
 static const ImU32 KEY_LABEL = IM_COL32(112, 119, 138, 255);
 static const ImU32 PIANO_CASE = IM_COL32(11, 13, 19, 255);
 
-// One color per chord type, used for the dots, the chips and the legend.
+// One color per chord type (in chords.db display order), used for the dots,
+// the chips and the legend. The first four are major, minor, diminished and
+// augmented; chord types added later get the next colors.
 static ImU32 typeColor(int typeIndex) {
-    switch (typeIndex) {
-        case CT::MAJOR: return IM_COL32(96, 165, 250, 255);       // blue
-        case CT::MINOR: return IM_COL32(251, 146, 60, 255);       // orange
-        case CT::DIMINISHED: return IM_COL32(192, 132, 252, 255); // purple
-        case CT::AUGMENTED: return IM_COL32(74, 222, 128, 255);   // green
-        default: return IM_COL32(200, 200, 200, 255);
+    static const ImU32 palette[] = {
+        IM_COL32(96, 165, 250, 255),   // blue
+        IM_COL32(251, 146, 60, 255),   // orange
+        IM_COL32(192, 132, 252, 255),  // purple
+        IM_COL32(74, 222, 128, 255),   // green
+        IM_COL32(244, 114, 182, 255),  // pink
+        IM_COL32(45, 212, 191, 255),   // teal
+        IM_COL32(248, 113, 113, 255),  // red
+        IM_COL32(163, 230, 53, 255),   // lime
+    };
+    if (typeIndex < 0) {
+        return IM_COL32(200, 200, 200, 255);
     }
+    return palette[static_cast<std::size_t>(typeIndex) % (sizeof(palette) / sizeof(palette[0]))];
 }
 
 static ImVec4 vec4(ImU32 color) {
@@ -65,41 +83,20 @@ static float textWidth(float size, const char* text) {
 
 // ------------------------------------------------ computer keyboard as piano
 
-struct ComputerKey {
-    ImGuiKey key;
-    int note;
-    const char* letter;
-};
-
-// Like a piano: A S D F ... are the white keys, W E T Y ... the black keys.
-static const ComputerKey COMPUTER_KEYS[] = {
-    { ImGuiKey_A, 60, "A" }, { ImGuiKey_W, 61, "W" }, { ImGuiKey_S, 62, "S" },
-    { ImGuiKey_E, 63, "E" }, { ImGuiKey_D, 64, "D" }, { ImGuiKey_F, 65, "F" },
-    { ImGuiKey_T, 66, "T" }, { ImGuiKey_G, 67, "G" }, { ImGuiKey_Y, 68, "Y" },
-    { ImGuiKey_H, 69, "H" }, { ImGuiKey_U, 70, "U" }, { ImGuiKey_J, 71, "J" },
-    { ImGuiKey_K, 72, "K" }, { ImGuiKey_O, 73, "O" }, { ImGuiKey_L, 74, "L" },
-    { ImGuiKey_P, 75, "P" }, { ImGuiKey_Semicolon, 76, ";" },
-};
-
-static const char* computerKeyLetter(int note) {
-    for (const ComputerKey& k : COMPUTER_KEYS) {
-        if (k.note == note) {
-            return k.letter;
-        }
+// The ImGui key for a computer key letter from pianoInput.hpp.
+static ImGuiKey imguiKeyFor(char letter) {
+    if (letter == ';') {
+        return ImGuiKey_Semicolon;
     }
-    return "";
+    return static_cast<ImGuiKey>(ImGuiKey_A + (letter - 'A'));
 }
 
-// "C4 E4 G4" for a list of notes.
-static std::string noteNames(const std::vector<int>& notes) {
-    std::string text;
-    for (int note : notes) {
-        if (!text.empty()) {
-            text += " ";
-        }
-        text += PianoLayout::noteName(note);
+// A key's label without the octave: "Db4" -> "Db".
+static std::string withoutOctave(std::string name) {
+    while (!name.empty() && (std::isdigit(static_cast<unsigned char>(name.back())) || name.back() == '-')) {
+        name.pop_back();
     }
-    return text;
+    return name;
 }
 
 // ------------------------------------------------------------ look and feel
@@ -166,9 +163,11 @@ static void applyTheme() {
 
 // A card is a rounded box with a small grey title and a thin line under it.
 // Every box in the window is a card, so they all look the same.
-static void beginCard(const char* id, ImVec2 size, const char* title) {
+// scroll = true lets a long card scroll instead of cutting off its content.
+static void beginCard(const char* id, ImVec2 size, const char* title, bool scroll = false) {
     ImGui::BeginChild(id, size, ImGuiChildFlags_Borders,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+                      scroll ? ImGuiWindowFlags_None
+                             : ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     if (title != nullptr) {
         ImGui::PushStyleColor(ImGuiCol_Text, vec4(COLOR_MUTED));
         ImGui::TextUnformatted(title);
@@ -271,18 +270,33 @@ void UI::setup() {
     ImGui_ImplOpenGL3_Init(glslVersion);
 }
 
-void UI::setChordLabel(std::string newLabel) {
-    // An empty label would leave a blank space, so show "--" instead.
-    chordLabel = newLabel.empty() ? "--" : std::move(newLabel);
+void UI::attach(ChordEngine& chordEngine) {
+    engine = &chordEngine;
+    if (pendingIdleSeconds >= 0.0) {
+        engine->session.setIdleSeconds(pendingIdleSeconds);
+    }
+    engine->session.setLearning(mode == Mode::Learner);
 }
 
-void UI::setConnectionStatus(std::string newStatus, bool isConnected) {
-    connectionStatus = std::move(newStatus);
-    connected = isConnected;
+void UI::setProgress(ProgressReport report) {
+    progress = std::move(report);
+}
+
+void UI::setMidiStatus(MidiStatus status) {
+    midi = std::move(status);
+}
+
+std::optional<MidiRequest> UI::takeMidiRequest() {
+    std::optional<MidiRequest> request = std::move(midiRequest);
+    midiRequest.reset();
+    return request;
 }
 
 void UI::setIdleSeconds(double seconds) {
-    idleSeconds = seconds;
+    pendingIdleSeconds = seconds;
+    if (engine != nullptr) {
+        engine->session.setIdleSeconds(seconds);
+    }
 }
 
 void UI::setLearnerMode(bool learner) {
@@ -291,14 +305,15 @@ void UI::setLearnerMode(bool learner) {
 
 // Switching mode clears everything the old mode was showing.
 void UI::changeMode(Mode newMode) {
+    if (mode == Mode::Quiz && newMode != Mode::Quiz && engine != nullptr) {
+        engine->quiz.stop();
+    }
     mode = newMode;
-    suggestionsVisible = false;
-    suggestRequested = false;
-    selectedSuggestion = -1;
-    feedback.clear();
-    highlightType = -1;
-    highlightRootPc = -1;
-    lastChangeTime = ImGui::GetCurrentContext() ? ImGui::GetTime() : 0.0;
+    exampleRootPc = -1;
+    if (engine != nullptr) {
+        engine->session.setLearning(mode == Mode::Learner);
+        engine->session.reset();
+    }
 }
 
 bool UI::shouldClose() const {
@@ -306,7 +321,7 @@ bool UI::shouldClose() const {
 }
 
 std::unordered_set<int> UI::getMouseKeys() const {
-    return mouseKeys;
+    return input.mouseKeys;
 }
 
 // -------------------------------------------------------------- main frame
@@ -315,6 +330,14 @@ void UI::toggleFullscreen() {
     if (window == nullptr) {
         return;
     }
+#ifdef CHORD_MAXIMIZE_INSTEAD
+    if (!fullscreen) {
+        glfwMaximizeWindow(window);
+    } else {
+        glfwRestoreWindow(window);
+    }
+    return;
+#endif
     if (!fullscreen) {
         glfwGetWindowPos(window, &windowedX, &windowedY);
         glfwGetWindowSize(window, &windowedW, &windowedH);
@@ -331,32 +354,40 @@ void UI::toggleFullscreen() {
     }
 }
 
-// The text shown in the big chord name: the app's label, or the UI's own.
+// The text shown in the big chord name: "Eb Major" for a chord, otherwise
+// ChordLogic's label ("Eb", "C (unnamed: +1 +2)"), or "--" for nothing.
 std::string UI::displayLabel() const {
-    if (chordLabel == "--" && currentChord.found) {
-        return CT::chordName(currentChord.rootPc, currentChord.typeIndex);
+    if (const auto& chord = session().currentChord()) {
+        return logic().chordName(chord->chord());
     }
-    return chordLabel;
+    const std::string& label = session().analysis().label;
+    return label.empty() ? "--" : label;
 }
 
 std::unordered_set<int> UI::update(std::unordered_set<int> pressedKeys) {
+    if (engine == nullptr) {
+        throw std::logic_error("UI::attach() must be called before UI::update()");
+    }
     if (window == nullptr) {
-        mouseKeys.clear();
-        mouseLatched.clear();
-        computerKeys.clear();
+        input.releaseMouseKeys();
+        input.computerKeys.clear();
         return {};
     }
 
     // Do not draw while the window is minimized.
     if (glfwGetWindowAttrib(window, GLFW_ICONIFIED)) {
         glfwWaitEventsTimeout(0.1);
-        mouseKeys.clear();
-        mouseLatched.clear();
-        computerKeys.clear();
+        input.releaseMouseKeys();
+        input.computerKeys.clear();
         return {};
     }
 
     glfwPollEvents();
+
+#ifdef CHORD_MAXIMIZE_INSTEAD
+    // The green window button can also maximize, so follow the real state.
+    fullscreen = (glfwGetWindowAttrib(window, GLFW_MAXIMIZED) == GLFW_TRUE);
+#endif
 
     // Changing fullscreen is done here, between frames.
     if (wantFullscreenToggle) {
@@ -373,7 +404,9 @@ std::unordered_set<int> UI::update(std::unordered_set<int> pressedKeys) {
         if (ImGui::IsKeyPressed(ImGuiKey_F11, false)) {
             wantFullscreenToggle = true;
         }
-        if (ImGui::IsKeyPressed(ImGuiKey_B, false)) {
+        // B is not a piano key, but ignore it while piano keys are held so
+        // playing a chord never resizes the keyboard.
+        if (ImGui::IsKeyPressed(ImGuiKey_B, false) && input.computerKeys.empty()) {
             bigKeyboard = !bigKeyboard;
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
@@ -403,26 +436,37 @@ std::unordered_set<int> UI::update(std::unordered_set<int> pressedKeys) {
     // The keys to draw as pressed: the MIDI keyboard's keys, the computer
     // keyboard's keys and the keys held with the mouse.
     updateComputerKeys();
-    pressedKeys.insert(mouseKeys.begin(), mouseKeys.end());
-    pressedKeys.insert(computerKeys.begin(), computerKeys.end());
+    // pressedKeys comes from the backend (MIDI + keys the UI sent earlier).
+    // Draw everything together, but only return the keys the UI owns.
+    pressedKeys = input.allPressed(pressedKeys);
 
     drawModeBar();
 
-    updateAnalysis(pressedKeys);
     computeGlow(pressedKeys);
 
     float spacing = ImGui::GetStyle().ItemSpacing.x;
     float fullWidth = ImGui::GetContentRegionAvail().x;
     bool learning = (mode == Mode::Learner);
 
+    bool quizzing = (mode == Mode::Quiz);
+
     if (bigKeyboard) {
-        // Big keyboard: the chord name on a slim strip, the piano fills the rest.
-        drawChordStrip(pressedKeys, ImVec2(0, 64));
+        // Big keyboard: the chord name (or the quiz question) on a slim
+        // strip, the piano fills the rest.
+        if (quizzing) {
+            drawQuizPromptBox(ImVec2(0, 64));
+        } else {
+            drawChordStrip(pressedKeys, ImVec2(0, 64));
+        }
         drawPianoBox(pressedKeys, ImVec2(0, 0));
     } else if (narrow) {
         // One column, from top to bottom. The window scrolls.
         drawStatusBox(ImVec2(0, 142));
-        drawChordBox(pressedKeys, ImVec2(0, 142));
+        if (quizzing) {
+            drawQuizPromptBox(ImVec2(0, 142));
+        } else {
+            drawChordBox(pressedKeys, ImVec2(0, 142));
+        }
         drawHistoryRow();
 
         float pianoScale = std::max(0.4f, (fullWidth - 56.0f) / (PianoLayout::WHITE_KEY_COUNT * PianoLayout::WHITE_KEY_WIDTH));
@@ -431,19 +475,26 @@ std::unordered_set<int> UI::update(std::unordered_set<int> pressedKeys) {
             drawChordHelperBox(pressedKeys, ImVec2(0, 270));
             drawSuggestionBox(ImVec2(0, 260));
             drawInversionBox(ImVec2(0, 240));
+        } else if (quizzing) {
+            drawQuizControlsBox(ImVec2(0, 260));
+            drawProgressBox(ImVec2(0, 300));
         }
     } else {
-        // Row 1: connection status and the detected chord.
+        // Row 1: connection status and the detected chord (or the question).
         float statusWidth = 310.0f;
         drawStatusBox(ImVec2(statusWidth, 142));
         ImGui::SameLine();
-        drawChordBox(pressedKeys, ImVec2(fullWidth - statusWidth - spacing, 142));
+        if (quizzing) {
+            drawQuizPromptBox(ImVec2(fullWidth - statusWidth - spacing, 142));
+        } else {
+            drawChordBox(pressedKeys, ImVec2(fullWidth - statusWidth - spacing, 142));
+        }
 
-        // Row 2: the chords played so far.
+        // Row 2: the chords played so far (or the quiz answers).
         drawHistoryRow();
 
-        if (learning) {
-            // The piano gets the full width and most of the height. Three
+        if (learning || quizzing) {
+            // The piano gets the full width and most of the height. The
             // cards sit side by side below it.
             float remaining = ImGui::GetContentRegionAvail().y;
             float gap = ImGui::GetStyle().ItemSpacing.y;
@@ -452,14 +503,21 @@ std::unordered_set<int> UI::update(std::unordered_set<int> pressedKeys) {
             drawPianoBox(pressedKeys, ImVec2(0, pianoRow));
 
             float rowHeight = std::max(lastRow, remaining - pianoRow - gap);
-            float ideasWidth = fullWidth * 0.36f;
-            float helperWidth = fullWidth * 0.33f;
-            float inversionWidth = fullWidth - ideasWidth - helperWidth - spacing * 2.0f;
-            drawSuggestionBox(ImVec2(ideasWidth, rowHeight));
-            ImGui::SameLine();
-            drawChordHelperBox(pressedKeys, ImVec2(helperWidth, rowHeight));
-            ImGui::SameLine();
-            drawInversionBox(ImVec2(inversionWidth, rowHeight));
+            if (learning) {
+                float ideasWidth = fullWidth * 0.36f;
+                float helperWidth = fullWidth * 0.33f;
+                float inversionWidth = fullWidth - ideasWidth - helperWidth - spacing * 2.0f;
+                drawSuggestionBox(ImVec2(ideasWidth, rowHeight));
+                ImGui::SameLine();
+                drawChordHelperBox(pressedKeys, ImVec2(helperWidth, rowHeight));
+                ImGui::SameLine();
+                drawInversionBox(ImVec2(inversionWidth, rowHeight));
+            } else {
+                float controlsWidth = fullWidth * 0.45f;
+                drawQuizControlsBox(ImVec2(controlsWidth, rowHeight));
+                ImGui::SameLine();
+                drawProgressBox(ImVec2(fullWidth - controlsWidth - spacing, rowHeight));
+            }
         } else {
             // Player mode: a big piano and nothing else, no colors, no ideas.
             drawPianoBox(pressedKeys, ImVec2(0, 0));
@@ -470,6 +528,8 @@ std::unordered_set<int> UI::update(std::unordered_set<int> pressedKeys) {
     drawModeChooser();
 
     ImGui::End();
+
+    drawNotice();
 
     ImGui::Render();
 
@@ -488,14 +548,11 @@ std::unordered_set<int> UI::update(std::unordered_set<int> pressedKeys) {
 
     // Never feed externally supplied notes back into UI ownership.
     if (shouldClose() || !glfwGetWindowAttrib(window, GLFW_FOCUSED)) {
-        mouseKeys.clear();
-        mouseLatched.clear();
-        computerKeys.clear();
+        input.releaseMouseKeys();
+        input.computerKeys.clear();
         return {};
     }
-    auto uiKeys = mouseKeys;
-    uiKeys.insert(computerKeys.begin(), computerKeys.end());
-    return uiKeys;
+    return input.allPressed({});  // only the mouse and computer keyboard keys
 }
 
 void UI::shutdown() {
@@ -517,146 +574,45 @@ void UI::shutdown() {
 void UI::updateComputerKeys() {
     // Z and X switch between two octaves, so every piano key can be reached.
     if (ImGui::IsKeyPressed(ImGuiKey_Z, false)) {
-        octaveShift = 0;
+        input.setHighOctave(false);
     }
     if (ImGui::IsKeyPressed(ImGuiKey_X, false)) {
-        octaveShift = 12;
+        input.setHighOctave(true);
     }
 
-    computerKeys.clear();
-    for (const ComputerKey& k : COMPUTER_KEYS) {
-        int note = k.note + octaveShift;
-        if (ImGui::IsKeyDown(k.key) && PianoLayout::isInRange(note)) {
-            computerKeys.insert(note);
+    std::vector<char> held;
+    for (const PianoInput::ComputerKeyDef& k : PianoInput::computerKeys()) {
+        if (ImGui::IsKeyDown(imguiKeyFor(k.letter[0]))) {
+            held.push_back(k.letter[0]);
         }
     }
-}
-
-// Four friendly chords to start with when nothing has been played yet.
-static std::vector<CT::Suggestion> starterChords() {
-    return {
-        CT::suggestionFor(0, 0, "A friendly place to start"),
-        CT::suggestionFor(0, 4, "Bright and open"),
-        CT::suggestionFor(0, 5, "Soft and a little sad"),
-        CT::suggestionFor(0, 3, "Warm, used in many songs"),
-    };
-}
-
-void UI::buildSuggestions() {
-    suggestions.clear();
-    bridgeText.clear();
-    if (!history.empty() && keyPc >= 0) {
-        const CT::PlayedChord& last = history.back();
-        suggestions = CT::suggestNext(keyPc, last.rootPc, last.typeIndex);
-        bridgeText = CT::bridgeMessage(keyPc, last.rootPc, last.typeIndex);
-    } else {
-        suggestions = starterChords();
-    }
-    suggestionsVisible = true;
-    selectedSuggestion = -1;
-    feedback.clear();
-}
-
-// A friendly reply when the player plays a chord while ideas were showing.
-// Playing something that is not on the list is always fine.
-std::string UI::makeFeedback(int oldKeyPc, const CT::IdentifiedChord& played) const {
-    std::string name = CT::chordName(played.rootPc, played.typeIndex);
-    for (size_t i = 0; i < suggestions.size(); i++) {
-        if (suggestions[i].rootPc == played.rootPc && suggestions[i].typeIndex == played.typeIndex) {
-            return "Nice! " + name + " was idea " + std::to_string(i + 1) + ".";
-        }
-    }
-    if (oldKeyPc >= 0 && CT::isDiatonic(oldKeyPc, played.rootPc, played.typeIndex)) {
-        return name + " was not on the list, but it fits the key. Going your own way is great.";
-    }
-    if (oldKeyPc >= 0) {
-        return name + " is outside the key. That adds color, and it is totally fine.";
-    }
-    return name + " is a fine choice. Play on!";
-}
-
-void UI::updateAnalysis(const std::unordered_set<int>& pressedKeys) {
-    double now = ImGui::GetTime();
-
-    // Something changed: a key went down or up.
-    if (pressedKeys != lastPressed) {
-        lastPressed = pressedKeys;
-        lastChangeTime = now;
-        if (!pressedKeys.empty()) {
-            hasPlayed = true;
-        }
-
-        // A new full chord goes into the "You played" row. Single notes or
-        // unfinished chords are fine too, they just do not count as a chord.
-        CT::IdentifiedChord identified = CT::identifyChord(pressedKeys);
-        bool isNewChord = identified.found &&
-            (!currentChord.found ||
-             identified.rootPc != currentChord.rootPc ||
-             identified.typeIndex != currentChord.typeIndex);
-        if (isNewChord) {
-            int oldKeyPc = keyPc;
-            if (suggestionsVisible) {
-                feedback = makeFeedback(oldKeyPc, identified);
-            } else {
-                feedback.clear();
-            }
-            history.push_back(CT::PlayedChord{ identified.rootPc, identified.typeIndex });
-            if (history.size() > 8) {
-                history.erase(history.begin());
-            }
-            // The old ideas are done. New ones can appear after the next pause.
-            suggestionsVisible = false;
-            suggestRequested = false;
-            selectedSuggestion = -1;
-        }
-        currentChord = identified;
-        keyPc = CT::detectKey(history);
-    }
-
-    pausedFor = now - lastChangeTime;
-
-    // Learner mode only. Ideas appear after a pause (if turned on) or when
-    // the player asks. They stay until a new chord is played.
-    if (mode == Mode::Learner && !suggestionsVisible) {
-        bool byPause = autoSuggest && hasPlayed && pausedFor >= idleSeconds;
-        if (byPause || suggestRequested) {
-            buildSuggestions();
-            suggestedByPause = byPause && !suggestRequested;
-        }
-    }
+    input.updateComputer(held);
 }
 
 void UI::computeGlow(const std::unordered_set<int>& pressedKeys) {
     glowNotes.clear();
     glowCaption.clear();
 
-    // Player mode has no colors at all.
-    if (mode != Mode::Learner) {
+    // Quiz: after a wrong answer, show the chord that was asked for.
+    if (mode == Mode::Quiz) {
+        const QuizAnswer* last = quiz().lastAnswer();
+        if (quiz().state() == Quiz::State::ShowingAnswer && last != nullptr && !last->correct) {
+            const QuizQuestion& q = last->question;
+            glowNotes = logic().chordNotes(q.chord, q.inversion);
+            glowCaption = "Glowing = " + logic().describe(q.chord, q.inversion) +
+                          " (the chord that was asked for)";
+        }
         return;
     }
 
-    int shown = selectedSuggestion;
-    if (shown < 0 && suggestionsVisible && !suggestions.empty()) {
-        shown = 0;  // by default show the first idea
+    // Learner mode: the session decides (the chosen chord, or an idea).
+    // Player mode has no colors at all.
+    if (session().takeMovedOn()) {
+        exampleRootPc = -1;  // the inversion box follows the played chord again
     }
-
-    if (suggestionsVisible && shown >= 0 && shown < static_cast<int>(suggestions.size())) {
-        const CT::Suggestion& s = suggestions[shown];
-        glowNotes = CT::chordNotes(s.rootPc, s.typeIndex, 0);
-        glowCaption = "Glowing = " + CT::chordName(s.rootPc, s.typeIndex) + " (an idea, not a rule)";
-    } else if (highlightType >= 0) {
-        int root = 0;
-        if (highlightRootPc >= 0) {
-            root = highlightRootPc;
-        } else if (!pressedKeys.empty()) {
-            root = CT::pitchClass(CT::lowestNote(pressedKeys));
-        } else if (!history.empty()) {
-            root = history.back().rootPc;
-        }
-        glowNotes = CT::chordNotes(root, highlightType, highlightInversion);
-        glowCaption = "Glowing = " + CT::chordName(root, highlightType) + ", " +
-                      CT::inversionName(highlightInversion);
-    }
+    Glow glow = session().glow(pressedKeys);
+    glowNotes = std::move(glow.notes);
+    glowCaption = std::move(glow.caption);
 }
 
 // ------------------------------------------------------------------- mode
@@ -689,6 +645,11 @@ void UI::drawModeChooser() {
         ImGui::SameLine();
         if (ImGui::Button("Player\n\nJust the piano.\nNo colors, no ideas", ImVec2(250, 110))) {
             changeMode(Mode::Player);
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Quiz\n\nPlay the chord\nI am asked for", ImVec2(250, 110))) {
+            changeMode(Mode::Quiz);
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -749,12 +710,23 @@ void UI::drawModeBar() {
     if (toggleButton("Player", mode == Mode::Player) && mode != Mode::Player) {
         changeMode(Mode::Player);
     }
+    ImGui::SameLine();
+    if (toggleButton("Quiz", mode == Mode::Quiz) && mode != Mode::Quiz) {
+        changeMode(Mode::Quiz);
+    }
     if (!narrow) {
         ImGui::SameLine();
     }
 
+    // Note names on the keys: useful in every mode.
+    ImGui::Checkbox("Note names", &showNoteNames);
+    ImGui::SameLine();
+
     if (mode == Mode::Learner) {
-        ImGui::Checkbox("Ideas when I pause", &autoSuggest);
+        bool autoSuggest = session().autoSuggest();
+        if (ImGui::Checkbox("Ideas when I pause", &autoSuggest)) {
+            session().setAutoSuggest(autoSuggest);
+        }
         ImGui::SameLine();
         ImGui::Checkbox("Color dots", &showDots);
     } else if (mode == Mode::Player) {
@@ -762,12 +734,21 @@ void UI::drawModeBar() {
         ImGui::PushStyleColor(ImGuiCol_Text, vec4(COLOR_MUTED));
         ImGui::TextUnformatted("Just play. No colors or ideas.");
         ImGui::PopStyleColor();
+    } else if (mode == Mode::Quiz) {
+        ImGui::AlignTextToFramePadding();
+        ImGui::PushStyleColor(ImGuiCol_Text, vec4(COLOR_MUTED));
+        ImGui::TextUnformatted("Play the chord shown. The lowest note counts.");
+        ImGui::PopStyleColor();
     }
 
     // Buttons for the size of the keyboard. On a wide window they sit at the
     // right edge, on a narrow one they get their own line.
     const char* bigLabel = bigKeyboard ? "Exit big keyboard" : "Big keyboard";
+#ifdef CHORD_MAXIMIZE_INSTEAD
+    const char* fullLabel = fullscreen ? "Restore window" : "Maximize window";
+#else
     const char* fullLabel = fullscreen ? "Exit fullscreen" : "Fullscreen";
+#endif
     const char* releaseLabel = "Release all keys";
     if (!narrow) {
         float padding = ImGui::GetStyle().FramePadding.x * 2.0f;
@@ -789,12 +770,11 @@ void UI::drawModeBar() {
         wantFullscreenToggle = true;
     }
     if (ImGui::IsItemHovered()) {
-        ImGui::SetTooltip("Use the whole screen (shortcut: F11)");
+        ImGui::SetTooltip("Make the window fill the screen (shortcut: F11)");
     }
     ImGui::SameLine();
     if (ImGui::Button(releaseLabel)) {
-        mouseLatched.clear();
-        mouseKeys.clear();
+        input.releaseMouseKeys();
     }
 
     ImGui::EndChild();
@@ -804,12 +784,13 @@ void UI::drawModeBar() {
 void UI::drawChordStrip(const std::unordered_set<int>& pressedKeys, ImVec2 size) {
     beginCard("ChordStrip", size, nullptr);
 
+    const auto& currentChord = session().currentChord();
     std::string label = displayLabel();
     bool hasChord = (label != "--");
     ImU32 labelColor = COLOR_MUTED;
     if (hasChord) {
-        labelColor = (mode == Mode::Learner && currentChord.found) ? typeColor(currentChord.typeIndex)
-                                                                    : COLOR_ACCENT;
+        labelColor = (mode == Mode::Learner && currentChord) ? typeColor(currentChord->typeIndex)
+                                                             : COLOR_ACCENT;
     }
 
     ImDrawList* drawList = ImGui::GetWindowDrawList();
@@ -820,9 +801,10 @@ void UI::drawChordStrip(const std::unordered_set<int>& pressedKeys, ImVec2 size)
     ImGui::SameLine();
 
     std::vector<int> lit = PianoLayout::keysToHighlight(pressedKeys);
-    std::string notes = lit.empty() ? "Press keys to start" : PianoLayout::describeKeys(lit);
-    if (currentChord.found) {
-        notes += "   (" + CT::inversionName(currentChord.inversion) + ")";
+    std::string notes = lit.empty() ? "Press keys to start"
+                                    : ChordLogic::describeNotes(lit);
+    if (currentChord) {
+        notes += "   (" + currentChord->name + ", " + ChordLogic::inversionName(currentChord->inversion) + ")";
     }
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (bigSize - ImGui::GetTextLineHeight()) * 0.5f);
     ImGui::PushStyleColor(ImGuiCol_Text, vec4(COLOR_MUTED));
@@ -832,12 +814,88 @@ void UI::drawChordStrip(const std::unordered_set<int>& pressedKeys, ImVec2 size)
     ImGui::EndChild();
 }
 
+// A small box at the side when a chord is outside the key. It never blocks
+// the playing: the player can ignore it, and it fades away by itself.
+void UI::drawNotice() {
+    if (mode != Mode::Learner || !session().noticeVisible()) {
+        return;
+    }
+
+    ImGuiViewport* viewport = ImGui::GetMainViewport();
+    float margin = 20.0f;
+    if (narrow) {
+        ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - margin,
+                                       viewport->WorkPos.y + viewport->WorkSize.y - margin),
+                                ImGuiCond_Always, ImVec2(1.0f, 1.0f));
+    } else {
+        ImGui::SetNextWindowPos(ImVec2(viewport->WorkPos.x + viewport->WorkSize.x - margin,
+                                       viewport->WorkPos.y + 116.0f),
+                                ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    }
+
+    float wrapWidth = std::min(380.0f, viewport->WorkSize.x - 80.0f);
+
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 12.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1.5f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(16.0f, 14.0f));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, vec4(IM_COL32(32, 28, 20, 245)));
+    ImGui::PushStyleColor(ImGuiCol_Border, vec4(COLOR_AMBER));
+
+    ImGuiWindowFlags flags = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                             ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse |
+                             ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav;
+    if (ImGui::Begin("OutsideKeyNotice", nullptr, flags)) {
+        ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + wrapWidth);
+
+        ImGui::TextColored(vec4(COLOR_AMBER), "Outside the key");
+        ImGui::PushStyleColor(ImGuiCol_Text, vec4(COLOR_MUTED));
+        ImGui::TextWrapped("%s is not in %s. That is fine, keep playing.",
+                           logic().chordName(session().noticeChord()).c_str(),
+                           KeyAnalysis::keyName(session().noticeKeyPc()).c_str());
+        ImGui::PopStyleColor();
+        ImGui::Spacing();
+
+        if (ImGui::Button("Keep playing")) {
+            session().dismissNotice();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Start fresh here")) {
+            session().startFreshHere();
+        }
+
+        ImGui::PopTextWrapPos();
+    }
+    ImGui::End();
+
+    ImGui::PopStyleColor(2);
+    ImGui::PopStyleVar(3);
+}
+
 // ------------------------------------------------------------------- cards
 
 void UI::drawStatusBox(ImVec2 size) {
     beginCard("MidiInputBox", size, "MIDI INPUT");
 
-    // A colored dot and a word: green = connected, amber = not connected.
+    const bool connected = !midi.connected.empty();
+    int keyboards = 0;
+    for (const std::string& port : midi.ports) {
+        if (!MidiDevices::isVirtualPort(port)) keyboards++;
+    }
+
+    // A colored dot and a few words: green = connected, amber = not yet.
+    const char* headline = "Connected";
+    if (!connected) {
+        if (!midi.available) {
+            headline = "MIDI is not available";
+        } else if (keyboards == 0) {
+            headline = "No keyboard found";
+        } else if (keyboards == 1) {
+            headline = "Not connected";
+        } else {
+            headline = "Choose a keyboard";
+        }
+    }
     ImDrawList* drawList = ImGui::GetWindowDrawList();
     ImVec2 p = ImGui::GetCursorScreenPos();
     float line = ImGui::GetTextLineHeight();
@@ -846,15 +904,76 @@ void UI::drawStatusBox(ImVec2 size) {
     ImGui::Dummy(ImVec2(18.0f, line));
     ImGui::SameLine();
     ImGui::PushStyleColor(ImGuiCol_Text, vec4(connected ? COLOR_GREEN : COLOR_AMBER));
-    ImGui::TextUnformatted(connected ? "Connected" : "Not connected");
+    ImGui::TextUnformatted(headline);
     ImGui::PopStyleColor();
 
-    ImGui::TextWrapped("%s", connectionStatus.c_str());
+    // The keyboards that are plugged in. Picking one connects to it.
+    if (!midi.ports.empty()) {
+        // Short names, unless two keyboards would look the same.
+        std::vector<std::string> names;
+        for (const std::string& port : midi.ports) {
+            names.push_back(MidiDevices::displayName(port));
+        }
+        for (std::size_t i = 0; i < names.size(); i++) {
+            if (std::count(names.begin(), names.end(), names[i]) > 1) {
+                names[i] = midi.ports[i];
+            }
+            if (MidiDevices::isVirtualPort(midi.ports[i])) {
+                names[i] += " (loopback)";
+            }
+        }
 
-    ImGui::PushStyleColor(ImGuiCol_Text, vec4(COLOR_MUTED));
-    ImGui::TextWrapped("No MIDI? Click the piano or press A W S E D F. Z / X = octave (%s).",
-                       octaveShift == 0 ? "low" : "high");
-    ImGui::PopStyleColor();
+        std::string preview = "Select a keyboard...";
+        for (std::size_t i = 0; i < midi.ports.size(); i++) {
+            if (midi.ports[i] == midi.connected) preview = names[i];
+        }
+
+        const char* disconnectLabel = "Disconnect";
+        float buttonWidth = connected ? ImGui::CalcTextSize(disconnectLabel).x +
+                                            ImGui::GetStyle().FramePadding.x * 2.0f +
+                                            ImGui::GetStyle().ItemSpacing.x
+                                      : 0.0f;
+        ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - buttonWidth);
+        if (ImGui::BeginCombo("##midiDevice", preview.c_str())) {
+            for (std::size_t i = 0; i < midi.ports.size(); i++) {
+                const bool isOpen = (midi.ports[i] == midi.connected);
+                if (ImGui::Selectable(names[i].c_str(), isOpen) && !isOpen) {
+                    midiRequest = MidiRequest{false, midi.ports[i]};
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (connected) {
+            ImGui::SameLine();
+            if (ImGui::Button(disconnectLabel)) {
+                midiRequest = MidiRequest{true, ""};
+            }
+        }
+    }
+
+    // What to do next, or what went wrong.
+    if (!connected && !midi.error.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, vec4(COLOR_AMBER));
+        ImGui::TextWrapped("%s", midi.error.c_str());
+        ImGui::PopStyleColor();
+    } else {
+        const char* octave = input.octaveShift == 0 ? "low" : "high";
+        ImGui::PushStyleColor(ImGuiCol_Text, vec4(COLOR_MUTED));
+        if (connected) {
+            ImGui::TextWrapped("You can also click the piano or press A W S E D F. Z / X = octave (%s).",
+                               octave);
+        } else if (keyboards == 0) {
+            ImGui::TextWrapped("Plug one in and it connects by itself. Meanwhile, click the piano "
+                               "or press A W S E D F. Z / X = octave (%s).", octave);
+        } else if (keyboards == 1) {
+            ImGui::TextWrapped("Pick it above to connect. Meanwhile, click the piano or press "
+                               "A W S E D F. Z / X = octave (%s).", octave);
+        } else {
+            ImGui::TextWrapped("Several are plugged in. Meanwhile, click the piano or press "
+                               "A W S E D F. Z / X = octave (%s).", octave);
+        }
+        ImGui::PopStyleColor();
+    }
 
     ImGui::EndChild();
 }
@@ -862,20 +981,17 @@ void UI::drawStatusBox(ImVec2 size) {
 void UI::drawChordBox(const std::unordered_set<int>& pressedKeys, ImVec2 size) {
     beginCard("ChordBox", size, "DETECTED CHORD");
 
-    // The label comes from the app (ChordLogic). If it has none yet, the UI
-    // names the chord itself so this box still teaches something.
-    std::string label = chordLabel;
-    if (label == "--" && currentChord.found) {
-        label = CT::chordName(currentChord.rootPc, currentChord.typeIndex);
-    }
+    // The label comes from ChordLogic.
+    const auto& currentChord = session().currentChord();
+    std::string label = displayLabel();
     bool hasChord = (label != "--");
 
     // The chord name is drawn much bigger than normal text. In Learner mode
     // it takes the color of the chord type (blue major, orange minor, ...).
     ImU32 labelColor = COLOR_MUTED;
     if (hasChord) {
-        labelColor = (mode == Mode::Learner && currentChord.found) ? typeColor(currentChord.typeIndex)
-                                                                    : COLOR_ACCENT;
+        labelColor = (mode == Mode::Learner && currentChord) ? typeColor(currentChord->typeIndex)
+                                                             : COLOR_ACCENT;
     }
     ImDrawList* drawList = ImGui::GetWindowDrawList();
     ImVec2 position = ImGui::GetCursorScreenPos();
@@ -889,13 +1005,13 @@ void UI::drawChordBox(const std::unordered_set<int>& pressedKeys, ImVec2 size) {
         subTitle("Press keys to start");
     } else {
         ImGui::AlignTextToFramePadding();
-        subTitle(PianoLayout::describeKeys(lit).c_str());
-        if (currentChord.found) {
+        subTitle(ChordLogic::describeNotes(lit).c_str());
+        if (currentChord) {
             ImGui::SameLine();
             ImGui::TextUnformatted(" ");
             ImGui::SameLine();
             ImDrawList* list = ImGui::GetWindowDrawList();
-            std::string text = CT::inversionName(currentChord.inversion);
+            std::string text = currentChord->name + ", " + ChordLogic::inversionName(currentChord->inversion);
             ImVec2 textSize = ImGui::CalcTextSize(text.c_str());
             ImVec2 chipPosition = ImGui::GetCursorScreenPos();
             ImVec2 chipSize(textSize.x + 20.0f, 24.0f);
@@ -933,6 +1049,30 @@ static void drawChip(const std::string& text, ImU32 color, int style) {
 void UI::drawHistoryRow() {
     beginCard("HistoryRow", ImVec2(0, 52), nullptr);
 
+    // Quiz: one chip per answer, green when right and red when wrong.
+    if (mode == Mode::Quiz) {
+        drawChip("ANSWERS", COLOR_MUTED, 0);
+        const auto& answers = quiz().answers();
+        if (answers.empty()) {
+            drawChip(quiz().running() ? "Play the chord shown above" : "Start a quiz below",
+                     COLOR_MUTED, 0);
+        }
+        size_t firstShown = (narrow && answers.size() > 4) ? answers.size() - 4 : 0;
+        for (size_t i = firstShown; i < answers.size(); i++) {
+            const QuizQuestion& q = answers[i].question;
+            std::string text = logic().chordSymbol(q.chord, q.inversion);
+            drawChip(text, answers[i].correct ? COLOR_GREEN : COLOR_RED, 1);
+        }
+        if (!quiz().questions().empty()) {
+            drawChip("Key: " + KeyAnalysis::keyName(quiz().keyPc()), COLOR_GREEN, 1);
+        }
+        ImGui::EndChild();
+        return;
+    }
+
+    const ChordSession& s = session();
+    const auto& history = s.history();
+
     drawChip("YOU PLAYED", COLOR_MUTED, 0);
 
     if (history.empty()) {
@@ -941,24 +1081,24 @@ void UI::drawHistoryRow() {
     // A narrow window only has room for the last few chords.
     size_t firstShown = (narrow && history.size() > 4) ? history.size() - 4 : 0;
     for (size_t i = firstShown; i < history.size(); i++) {
-        const CT::PlayedChord& chord = history[i];
+        const ChordRef& chord = history[i];
         bool isLast = (i + 1 == history.size());
         // Player mode keeps the chips plain: no colors.
         ImU32 chipColor = (mode == Mode::Learner) ? typeColor(chord.typeIndex)
                                                   : IM_COL32(150, 175, 210, 255);
-        drawChip(CT::chordShortName(chord.rootPc, chord.typeIndex), chipColor, isLast ? 2 : 1);
+        drawChip(logic().chordSymbol(chord), chipColor, isLast ? 2 : 1);
     }
 
-    if (mode == Mode::Learner && suggestionsVisible && suggestedByPause) {
+    if (mode == Mode::Learner && s.suggestionsVisible() && s.suggestedByPause()) {
         char text[96];
         std::snprintf(text, sizeof(text), "paused %d seconds, ideas are below",
-                      static_cast<int>(idleSeconds));
+                      static_cast<int>(s.idleSeconds()));
         drawChip(text, COLOR_AMBER, 1);
     }
 
-    if (keyPc >= 0) {
+    if (s.keyPc() >= 0) {
         std::string text = (history.size() >= 3 ? "Key: " : "Key guess: ") +
-                           CT::pitchClassName(keyPc) + " major";
+                           KeyAnalysis::keyName(s.keyPc());
         drawChip(text, COLOR_GREEN, 1);
     }
 
@@ -977,11 +1117,12 @@ void UI::drawPianoBox(const std::unordered_set<int>& pressedKeys, ImVec2 size) {
     ImVec2 windowPos = ImGui::GetWindowPos();
     float windowWidth = ImGui::GetWindowWidth();
     float legendWidth = 0.0f;
-    for (const CT::ChordType& type : CT::chordTypes()) {
+    const std::vector<ChordType>& chordTypes = logic().library().types();
+    for (const ChordType& type : chordTypes) {
         legendWidth += 18.0f + ImGui::CalcTextSize(type.name.c_str()).x + 22.0f;
     }
     legendWidth += 20.0f + ImGui::CalcTextSize("Highlighted chord").x;
-    bool legendInHeader = (mode == Mode::Learner) && (windowWidth > legendWidth + 280.0f);
+    bool legendInHeader = (mode == Mode::Learner) && (windowWidth > legendWidth + 620.0f);
 
     // Make the piano as big as the box allows. The sizes in pianoLayout.hpp
     // are for scale 1. "scale" is used sideways and "scaleY" up and down, so
@@ -1001,8 +1142,8 @@ void UI::drawPianoBox(const std::unordered_set<int>& pressedKeys, ImVec2 size) {
     if (legendInHeader) {
         float legendX = windowPos.x + windowWidth - legendWidth - ImGui::GetStyle().WindowPadding.x;
         float legendTop = windowPos.y + ImGui::GetStyle().WindowPadding.y;
-        for (int type = 0; type < static_cast<int>(CT::chordTypes().size()); type++) {
-            const std::string& name = CT::chordTypes()[type].name;
+        for (int type = 0; type < static_cast<int>(chordTypes.size()); type++) {
+            const std::string& name = chordTypes[static_cast<std::size_t>(type)].name;
             drawList->AddCircleFilled(ImVec2(legendX + 6.0f, legendTop + 8.0f), 6.0f, typeColor(type));
             drawList->AddText(ImVec2(legendX + 18.0f, legendTop - 1.0f), COLOR_TEXT, name.c_str());
             legendX += 18.0f + ImGui::CalcTextSize(name.c_str()).x + 22.0f;
@@ -1026,23 +1167,13 @@ void UI::drawPianoBox(const std::unordered_set<int>& pressedKeys, ImVec2 size) {
     // click latches a key (and Shift + click again lets go), so a whole chord
     // can be played with the mouse. The key under the mouse is found with
     // noteAtPoint() from pianoLayout.hpp.
-    mouseKeys = mouseLatched;
+    int noteUnderMouse = -1;
     if (ImGui::IsWindowHovered()) {
         ImVec2 mouse = ImGui::GetMousePos();
-        int note = noteAtPoint((mouse.x - origin.x) / scale, (mouse.y - origin.y) / scaleY);
-        if (note != -1) {
-            if (ImGui::GetIO().KeyShift) {
-                if (ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
-                    if (mouseLatched.erase(note) == 0) {
-                        mouseLatched.insert(note);
-                    }
-                    mouseKeys = mouseLatched;
-                }
-            } else if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-                mouseKeys.insert(note);
-            }
-        }
+        noteUnderMouse = noteAtPoint((mouse.x - origin.x) / scale, (mouse.y - origin.y) / scaleY);
     }
+    input.updateMouse(noteUnderMouse, ImGui::IsMouseDown(ImGuiMouseButton_Left),
+                      ImGui::IsMouseClicked(ImGuiMouseButton_Left), ImGui::GetIO().KeyShift);
 
     // A key is lit if the MIDI keyboard, the mouse or the computer keyboard
     // is holding it.
@@ -1057,10 +1188,10 @@ void UI::drawPianoBox(const std::unordered_set<int>& pressedKeys, ImVec2 size) {
     // Colored dots: which keys could finish a chord. They are shown while a
     // chord is still being built (not once it is complete).
     std::map<int, std::vector<ImU32>> dots;
-    if (mode == Mode::Learner && showDots && !pressedKeys.empty() && !currentChord.found) {
-        int lowest = CT::lowestNote(pressedKeys);
-        int lowestPc = CT::pitchClass(lowest);
-        for (const CT::Candidate& c : CT::possibleChords(pressedKeys)) {
+    if (mode == Mode::Learner && showDots && !pressedKeys.empty() && !session().currentChord()) {
+        int lowest = *std::min_element(pressedKeys.begin(), pressedKeys.end());
+        int lowestPc = Pitch::pitchClass(lowest);
+        for (const ChordCandidate& c : logic().possibleChords(pressedKeys)) {
             if (!c.possible) {
                 continue;
             }
@@ -1109,21 +1240,22 @@ void UI::drawPianoBox(const std::unordered_set<int>& pressedKeys, ImVec2 size) {
             drawList->AddRect(topLeft, bottomRight, KEY_EDGE, 5.0f, ImDrawFlags_RoundCornersBottom, 1.0f);
         }
 
-        // Labels: the note name on the C keys (where each octave starts) and
-        // the computer key that plays this note.
+        // Labels: the computer key that plays this note, and the note name
+        // (every key when "Note names" is on, otherwise only the C keys,
+        // where each octave starts).
         float labelY = bottomRight.y - 12.0f * scale - labelSize;
-        const char* letter = computerKeyLetter(note - octaveShift);
+        const char* letter = PianoInput::computerKeyLetter(note - input.octaveShift);
         if (letter[0] != '\0') {
             float w = textWidth(labelSize, letter);
             drawList->AddText(font, labelSize, ImVec2(x + (whiteWidth - w) * 0.5f, labelY),
                               KEY_LABEL, letter);
             labelY -= labelSize + 4.0f;
         }
-        if (note % 12 == 0) {
-            std::string name = noteName(note);
+        if (showNoteNames || note % 12 == 0) {
+            std::string name = ChordLogic::midiNoteName(note);
             float w = textWidth(labelSize, name.c_str());
             drawList->AddText(font, labelSize, ImVec2(x + (whiteWidth - w) * 0.5f, labelY),
-                              COLOR_ACCENT, name.c_str());
+                              note % 12 == 0 ? COLOR_ACCENT : COLOR_MUTED, name.c_str());
         }
     }
 
@@ -1154,12 +1286,19 @@ void UI::drawPianoBox(const std::unordered_set<int>& pressedKeys, ImVec2 size) {
             drawList->AddRect(topLeft, bottomRight, COLOR_GOLD, 4.0f, ImDrawFlags_RoundCornersBottom, 2.5f);
         }
 
-        const char* letter = computerKeyLetter(note - octaveShift);
+        float blackLabelY = bottomRight.y - 10.0f * scale - labelSize * 0.5f - 2.0f;
+        const char* letter = PianoInput::computerKeyLetter(note - input.octaveShift);
         if (letter[0] != '\0') {
             float w = textWidth(labelSize, letter);
-            drawList->AddText(font, labelSize,
-                              ImVec2(x + (width - w) * 0.5f, bottomRight.y - 10.0f * scale - labelSize * 0.5f - 2.0f),
+            drawList->AddText(font, labelSize, ImVec2(x + (width - w) * 0.5f, blackLabelY),
                               IM_COL32(190, 196, 212, 255), letter);
+        }
+        blackLabelY -= labelSize + 3.0f;  // the note name always sits on the same line
+        if (showNoteNames) {
+            std::string name = withoutOctave(ChordLogic::midiNoteName(note));  // "Db4" -> "Db"
+            float w = textWidth(labelSize, name.c_str());
+            drawList->AddText(font, labelSize, ImVec2(x + (width - w) * 0.5f, blackLabelY),
+                              IM_COL32(150, 160, 185, 255), name.c_str());
         }
     }
 
@@ -1212,8 +1351,8 @@ void UI::drawPianoBox(const std::unordered_set<int>& pressedKeys, ImVec2 size) {
                     legendY += 22.0f;
                 }
             };
-            for (int type = 0; type < static_cast<int>(CT::chordTypes().size()); type++) {
-                const std::string& name = CT::chordTypes()[type].name;
+            for (int type = 0; type < static_cast<int>(chordTypes.size()); type++) {
+                const std::string& name = chordTypes[static_cast<std::size_t>(type)].name;
                 float itemWidth = 18.0f + ImGui::CalcTextSize(name.c_str()).x;
                 startItem(itemWidth);
                 drawList->AddCircleFilled(ImVec2(legendX + 6.0f, legendY + 8.0f), 6.0f, typeColor(type));
@@ -1238,6 +1377,8 @@ void UI::drawPianoBox(const std::unordered_set<int>& pressedKeys, ImVec2 size) {
                                   "Dots show which keys could finish a chord.");
             }
         }
+    } else if (mode == Mode::Quiz && !glowCaption.empty()) {
+        drawList->AddText(ImVec2(origin.x, legendY - 1.0f), COLOR_GOLD, glowCaption.c_str());
     } else {
         drawList->AddText(ImVec2(origin.x, legendY - 1.0f), COLOR_MUTED,
                           narrow ? "Click to play. Shift + click holds a key."
@@ -1250,18 +1391,41 @@ void UI::drawPianoBox(const std::unordered_set<int>& pressedKeys, ImVec2 size) {
 void UI::drawChordHelperBox(const std::unordered_set<int>& pressedKeys, ImVec2 size) {
     beginCard("HelperBox", size, "CHORD HELPER");
 
+    const std::vector<ChordType>& chordTypes = logic().library().types();
+    ChordSession& s = session();
+    const ChordSession::Highlight& chosen = s.highlight();
+
     // Dropdowns: choose a chord type and an inversion to see it on the piano.
-    const char* typeItems[] = { "None", "Major", "Minor", "Diminished", "Augmented" };
-    int typeChoice = highlightType + 1;
+    std::vector<const char*> typeItems = { "None" };
+    for (const ChordType& type : chordTypes) {
+        typeItems.push_back(type.name.c_str());
+    }
+    int typeChoice = chosen.typeIndex + 1;
     ImGui::SetNextItemWidth(160.0f);
-    if (ImGui::Combo("Highlight chord", &typeChoice, typeItems, 5)) {
-        highlightType = typeChoice - 1;
-        highlightRootPc = -1;
+    if (ImGui::Combo("Highlight chord", &typeChoice, typeItems.data(), static_cast<int>(typeItems.size()))) {
+        s.setHighlightType(typeChoice - 1);
     }
 
-    const char* inversionItems[] = { "Root position", "1st inversion", "2nd inversion" };
+    // As many inversions as the chord has notes.
+    const int inversionCount = chosen.active()
+        ? static_cast<int>(logic().chordSize(chosen.typeIndex))
+        : static_cast<int>(logic().library().maxChordSize());
+    int inversionChoice = std::min(chosen.inversion, inversionCount - 1);
+    std::vector<std::string> inversionNames;
+    for (int i = 0; i < inversionCount; i++) {
+        std::string name = ChordLogic::inversionName(i);
+        name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[0])));
+        inversionNames.push_back(name);
+    }
+    std::vector<const char*> inversionItems;
+    for (const std::string& name : inversionNames) {
+        inversionItems.push_back(name.c_str());
+    }
     ImGui::SetNextItemWidth(160.0f);
-    ImGui::Combo("Inversion", &highlightInversion, inversionItems, 3);
+    if (ImGui::Combo("Inversion", &inversionChoice, inversionItems.data(), inversionCount) ||
+        inversionChoice != chosen.inversion) {
+        s.setHighlightInversion(inversionChoice);
+    }
 
     ImGui::Spacing();
     subTitle("POSSIBLE CHORDS FROM THE PRESSED NOTE");
@@ -1270,18 +1434,11 @@ void UI::drawChordHelperBox(const std::unordered_set<int>& pressedKeys, ImVec2 s
 
     if (pressedKeys.empty()) {
         subTitle("Press a key to see what it could become.");
-    } else if (currentChord.found) {
-        ImGui::TextWrapped("Chord complete: %s",
-                           CT::chordName(currentChord.rootPc, currentChord.typeIndex).c_str());
+    } else if (const auto& chord = s.currentChord()) {
+        ImGui::TextWrapped("Chord complete: %s", logic().chordName(chord->chord()).c_str());
     } else {
-        int rootPc = CT::pitchClass(CT::lowestNote(pressedKeys));
-        std::set<int> pressedPcs;
-        for (int note : pressedKeys) {
-            pressedPcs.insert(CT::pitchClass(note));
-        }
-
         ImDrawList* drawList = ImGui::GetWindowDrawList();
-        for (const CT::Candidate& c : CT::possibleChords(pressedKeys)) {
+        for (const ChordCandidate& c : logic().possibleChords(pressedKeys)) {
             ImVec2 p = ImGui::GetCursorScreenPos();
             drawList->AddCircleFilled(ImVec2(p.x + 7.0f, p.y + ImGui::GetTextLineHeight() * 0.5f),
                                       6.0f, c.possible ? typeColor(c.typeIndex)
@@ -1289,24 +1446,20 @@ void UI::drawChordHelperBox(const std::unordered_set<int>& pressedKeys, ImVec2 s
             ImGui::Dummy(ImVec2(20.0f, ImGui::GetTextLineHeight()));
             ImGui::SameLine();
 
-            std::string name = CT::chordName(rootPc, c.typeIndex);
             if (c.possible) {
                 std::string need;
-                for (int pc : c.missingPcs) {
-                    need += (need.empty() ? "" : " + ") + CT::pitchClassName(pc);
+                for (const std::string& name : c.missingNames) {
+                    need += (need.empty() ? "" : " + ") + name;
                 }
-                ImGui::TextWrapped("%s: add %s", name.c_str(), need.c_str());
+                ImGui::TextWrapped("%s: add %s", c.name.c_str(), need.c_str());
             } else {
                 // Which pressed note does not belong to this chord?
-                std::vector<int> chordPcs = CT::chordPitchClasses(rootPc, c.typeIndex);
                 std::string wrong;
-                for (int pc : pressedPcs) {
-                    if (std::find(chordPcs.begin(), chordPcs.end(), pc) == chordPcs.end()) {
-                        wrong += (wrong.empty() ? "" : ", ") + CT::pitchClassName(pc);
-                    }
+                for (const std::string& name : c.extraNames) {
+                    wrong += (wrong.empty() ? "" : ", ") + name;
                 }
                 ImGui::PushStyleColor(ImGuiCol_Text, vec4(COLOR_MUTED));
-                ImGui::TextWrapped("%s: ruled out (no %s)", name.c_str(), wrong.c_str());
+                ImGui::TextWrapped("%s: ruled out (no %s)", c.name.c_str(), wrong.c_str());
                 ImGui::PopStyleColor();
             }
         }
@@ -1318,63 +1471,63 @@ void UI::drawChordHelperBox(const std::unordered_set<int>& pressedKeys, ImVec2 s
 void UI::drawSuggestionBox(ImVec2 size) {
     beginCard("SuggestionBox", size, "IDEAS FOR WHAT COMES NEXT");
 
+    ChordSession& s = session();
     ImVec4 amber = vec4(COLOR_AMBER);
 
     // A friendly reply to the chord that was just played.
-    if (!feedback.empty()) {
+    if (!s.feedback().empty()) {
         ImGui::PushStyleColor(ImGuiCol_Text, vec4(COLOR_GREEN));
-        ImGui::TextWrapped("%s", feedback.c_str());
+        ImGui::TextWrapped("%s", s.feedback().c_str());
         ImGui::PopStyleColor();
     }
 
-    if (!suggestionsVisible) {
-        subTitleWrapped(autoSuggest ? "Play whatever you like, nothing here is a rule. Ideas appear if you pause."
-                                    : "Play whatever you like, nothing here is a rule.");
+    if (!s.suggestionsVisible()) {
+        subTitleWrapped(s.autoSuggest() ? "Play whatever you like, nothing here is a rule. Ideas appear if you pause."
+                                        : "Play whatever you like, nothing here is a rule.");
         if (ImGui::Button("Show ideas now")) {
-            suggestRequested = true;
+            s.requestSuggestions();
         }
     } else {
-        if (history.empty()) {
+        if (s.history().empty()) {
             ImGui::PushStyleColor(ImGuiCol_Text, amber);
-            ImGui::TextWrapped("%s", hasPlayed ? "Those notes are not a full chord yet. Any three different notes work, or try:"
-                                               : "Not sure how to start? Any chord is fine. Some friendly ones:");
+            ImGui::TextWrapped("%s", s.hasPlayed() ? "Those notes are not a full chord yet. Any three different notes work, or try:"
+                                                   : "Not sure how to start? Any chord is fine. Some friendly ones:");
             ImGui::PopStyleColor();
         } else {
             ImGui::PushStyleColor(ImGuiCol_Text, amber);
-            ImGui::TextWrapped("Not sure what comes next? Some ideas (you can play anything):");
+            ImGui::TextWrapped("Some ideas in %s (you can play anything):",
+                               KeyAnalysis::keyName(s.ideasKeyPc()).c_str());
             ImGui::PopStyleColor();
         }
         ImDrawList* drawList = ImGui::GetWindowDrawList();
 
+        const auto& suggestions = s.suggestions();
         for (size_t i = 0; i < suggestions.size(); i++) {
-            const CT::Suggestion& s = suggestions[i];
+            const Suggestion& idea = suggestions[i];
             ImVec2 p = ImGui::GetCursorScreenPos();
             drawList->AddCircleFilled(ImVec2(p.x + 8.0f, p.y + ImGui::GetTextLineHeight() * 0.5f + 2.0f),
-                                      6.0f, typeColor(s.typeIndex));
+                                      6.0f, typeColor(idea.typeIndex));
             ImGui::Dummy(ImVec2(22.0f, ImGui::GetTextLineHeight() + 4.0f));
             ImGui::SameLine();
 
-            std::string label = std::to_string(i + 1) + ".  " + CT::chordName(s.rootPc, s.typeIndex) +
-                                ": " + s.reason;
-            bool selected = (static_cast<int>(i) == selectedSuggestion) ||
-                            (selectedSuggestion < 0 && i == 0);
+            std::string label = std::to_string(i + 1) + ".  " + logic().chordName(idea.chord()) +
+                                ": " + idea.reason;
+            bool selected = (static_cast<int>(i) == s.selectedSuggestion()) ||
+                            (s.selectedSuggestion() < 0 && i == 0);
             if (ImGui::Selectable(label.c_str(), selected)) {
-                selectedSuggestion = static_cast<int>(i);
+                s.selectSuggestion(static_cast<int>(i));
             }
         }
 
-        if (!bridgeText.empty()) {
+        if (!s.bridgeText().empty()) {
             ImGui::TextColored(amber, "Bridge:");
             ImGui::SameLine();
-            ImGui::TextWrapped("%s", bridgeText.c_str());
+            ImGui::TextWrapped("%s", s.bridgeText().c_str());
         }
         subTitle("Click an idea to see it on the piano.");
         ImGui::SameLine();
         if (ImGui::SmallButton("Hide ideas")) {
-            suggestionsVisible = false;
-            suggestRequested = false;
-            selectedSuggestion = -1;
-            lastChangeTime = ImGui::GetTime();  // wait a full pause before showing ideas again
+            s.hideSuggestions();
         }
     }
 
@@ -1384,49 +1537,80 @@ void UI::drawSuggestionBox(ImVec2 size) {
 void UI::drawInversionBox(ImVec2 size) {
     beginCard("InversionBox", size, "WHAT IS AN INVERSION?");
 
-    ImGui::TextWrapped("The same chord can have a different note at the bottom. "
-                       "The notes stay the same, only the order changes.");
+    ChordSession& s = session();
+    if (!s.practiceMessage().empty()) {
+        // A friendly reply replaces the intro text while it is showing.
+        ImVec4 color = s.practiceMood() == ChordSession::Mood::Happy ? vec4(COLOR_GREEN)
+                     : s.practiceMood() == ChordSession::Mood::Oops  ? vec4(COLOR_AMBER)
+                                                                     : vec4(COLOR_ACCENT);
+        ImGui::PushStyleColor(ImGuiCol_Text, color);
+        ImGui::TextWrapped("%s", s.practiceMessage().c_str());
+        ImGui::PopStyleColor();
+    } else {
+        ImGui::TextWrapped("The same chord can have a different note at the bottom. "
+                           "The notes stay the same, only the order changes.");
+    }
     ImGui::Spacing();
 
+    const std::vector<ChordType>& chordTypes = logic().library().types();
+    const auto& currentChord = s.currentChord();
+
     // Pick any chord to see its inversions. "Auto" follows what is being
-    // played (or C Major at the start).
-    const char* rootItems[] = { "Auto", "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B" };
-    const char* typeItems[] = { "Major", "Minor", "Diminished", "Augmented" };
+    // played (or the first chord type on C at the start).
+    std::vector<std::string> rootNames = { "Auto" };
+    for (int pc = 0; pc < 12; pc++) {
+        rootNames.push_back(ChordLogic::noteName(pc));
+    }
+    std::vector<const char*> rootItems;
+    for (const std::string& name : rootNames) {
+        rootItems.push_back(name.c_str());
+    }
+    std::vector<const char*> typeItems;
+    for (const ChordType& type : chordTypes) {
+        typeItems.push_back(type.name.c_str());
+    }
+
     ImGui::AlignTextToFramePadding();
     ImGui::TextColored(vec4(COLOR_ACCENT), "Example chord:");
     ImGui::SameLine();
     int rootChoice = exampleRootPc + 1;
     ImGui::SetNextItemWidth(84.0f);
-    if (ImGui::Combo("##exampleRoot", &rootChoice, rootItems, 13)) {
+    if (ImGui::Combo("##exampleRoot", &rootChoice, rootItems.data(), static_cast<int>(rootItems.size()))) {
         exampleRootPc = rootChoice - 1;
     }
     ImGui::SameLine();
     ImGui::BeginDisabled(exampleRootPc < 0);
     ImGui::SetNextItemWidth(130.0f);
-    ImGui::Combo("##exampleType", &exampleType, typeItems, 4);
+    ImGui::Combo("##exampleType", &exampleType, typeItems.data(), static_cast<int>(typeItems.size()));
     ImGui::EndDisabled();
 
-    CT::PlayedChord base{ 0, CT::MAJOR };
+    ChordRef base{ 0, 0 };
     if (exampleRootPc >= 0) {
-        base = CT::PlayedChord{ exampleRootPc, exampleType };
-    } else if (currentChord.found) {
-        base = CT::PlayedChord{ currentChord.rootPc, currentChord.typeIndex };
-    } else if (!history.empty()) {
-        base = history.back();
+        base = ChordRef{ exampleRootPc, exampleType };
+    } else if (currentChord) {
+        base = currentChord->chord();
+    } else if (!s.history().empty()) {
+        base = s.history().back();
     }
-    ImGui::TextColored(vec4(COLOR_ACCENT), "%s", CT::chordName(base.rootPc, base.typeIndex).c_str());
+    ImGui::TextColored(vec4(COLOR_ACCENT), "%s", logic().chordName(base).c_str());
+    if (s.highlight().active()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Clear glow")) {
+            s.clearPractice();
+        }
+    }
 
-    for (int inversion = 0; inversion < 3; inversion++) {
+    const int inversionCount = static_cast<int>(logic().chordSize(base.typeIndex));
+    for (int inversion = 0; inversion < inversionCount; inversion++) {
         ImGui::PushID(inversion);
 
-        std::vector<int> notes = CT::chordNotes(base.rootPc, base.typeIndex, inversion);
-        bool isPlaying = currentChord.found && currentChord.inversion == inversion &&
-                         currentChord.rootPc == base.rootPc &&
-                         currentChord.typeIndex == base.typeIndex;
+        std::vector<int> notes = logic().chordNotes(base, inversion);
+        bool isPlaying = currentChord && currentChord->inversion == inversion &&
+                         currentChord->chord() == base;
 
-        std::string name = CT::inversionName(inversion);
+        std::string name = ChordLogic::inversionName(inversion);
         name[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(name[0])));
-        std::string line = name + ":  " + noteNames(notes);
+        std::string line = name + ":  " + ChordLogic::describeNotes(notes);
         if (isPlaying) {
             ImGui::TextColored(vec4(COLOR_ACCENT), "%s  <- playing", line.c_str());
         } else {
@@ -1434,12 +1618,225 @@ void UI::drawInversionBox(ImVec2 size) {
         }
         ImGui::SameLine();
         if (ImGui::SmallButton("Show")) {
-            highlightType = base.typeIndex;
-            highlightRootPc = base.rootPc;
-            highlightInversion = inversion;
+            // Practice this chord. Keep it in the box, even after other
+            // chords are played.
+            s.startPractice(base, inversion);
+            exampleRootPc = base.rootPc;
+            exampleType = base.typeIndex;
         }
 
         ImGui::PopID();
+    }
+
+    ImGui::EndChild();
+}
+
+// ---------------------------------------------------------------------- quiz
+
+// The question, big: "Eb Major" and "1st inversion  (Eb/G)".
+void UI::drawQuizPromptBox(ImVec2 size) {
+    const bool slim = size.y < 100.0f;
+    beginCard("QuizPrompt", size, slim ? nullptr : "QUIZ");
+
+    const Quiz& q = quiz();
+    ImDrawList* drawList = ImGui::GetWindowDrawList();
+    ImVec2 position = ImGui::GetCursorScreenPos();
+    float bigSize = slim ? 30.0f : 44.0f;
+
+    std::string title;
+    std::string figures;  // figured bass for the inversion: "6", "64", ...
+    std::string detail;
+    ImU32 titleColor = COLOR_ACCENT;
+    if (const QuizQuestion* question = q.currentQuestion()) {
+        title = logic().chordName(question->chord);
+        figures = ChordLogic::figuredBass(logic().chordSize(question->chord.typeIndex),
+                                          question->inversion);
+        detail = ChordLogic::inversionName(question->inversion) + "   (" +
+                 logic().chordSymbol(question->chord, question->inversion) + ")   " +
+                 "Question " + std::to_string(q.currentIndex() + 1) + " of " +
+                 std::to_string(q.questions().size());
+        titleColor = typeColor(question->chord.typeIndex);
+    } else if (q.state() == Quiz::State::Finished) {
+        title = "Score: " + std::to_string(q.correctCount()) + " / " + std::to_string(q.answers().size());
+        detail = "Saved to your progress. Start another quiz below.";
+        titleColor = COLOR_GREEN;
+    } else {
+        title = "Ready?";
+        detail = "Choose the settings below and press Start quiz.";
+        titleColor = COLOR_MUTED;
+    }
+
+    drawList->AddText(ImGui::GetFont(), bigSize, position, titleColor, title.c_str());
+    float titleWidth = textWidth(bigSize, title.c_str());
+
+    // The inversion as small raised numbers after the name, like figured
+    // bass: one number at the top (Eb Major⁶), or two stacked (6 over 4).
+    if (!figures.empty()) {
+        float figureSize = bigSize * 0.46f;
+        float x = position.x + titleWidth + bigSize * 0.08f;
+        float figureWidth = 0.0f;
+        for (std::size_t i = 0; i < figures.size(); i++) {
+            const char digit[2] = { figures[i], '\0' };
+            float y = position.y + static_cast<float>(i) * figureSize * 0.92f;
+            drawList->AddText(ImGui::GetFont(), figureSize, ImVec2(x, y), titleColor, digit);
+            figureWidth = std::max(figureWidth, textWidth(figureSize, digit));
+        }
+        titleWidth += bigSize * 0.08f + figureWidth;
+    }
+
+    if (slim) {
+        ImGui::Dummy(ImVec2(titleWidth + 18.0f, bigSize));
+        ImGui::SameLine();
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (bigSize - ImGui::GetTextLineHeight()) * 0.5f);
+    } else {
+        ImGui::Dummy(ImVec2(0.0f, bigSize + 2.0f));
+    }
+    subTitle(detail.c_str());
+
+    ImGui::EndChild();
+}
+
+void UI::drawQuizControlsBox(ImVec2 size) {
+    beginCard("QuizControls", size, "QUIZ");
+
+    Quiz& q = quiz();
+
+    if (q.running()) {
+        // How the last answer went.
+        if (const QuizAnswer* last = q.lastAnswer()) {
+            const QuizQuestion& asked = last->question;
+            const std::string wanted = logic().chordSymbol(asked.chord, asked.inversion);
+            if (last->correct) {
+                ImGui::TextColored(vec4(COLOR_GREEN), "Correct! %s", wanted.c_str());
+            } else if (last->skipped) {
+                ImGui::TextColored(vec4(COLOR_AMBER), "Skipped %s (%s).", wanted.c_str(),
+                                   logic().describe(asked.chord, asked.inversion).c_str());
+            } else {
+                ImGui::PushStyleColor(ImGuiCol_Text, vec4(COLOR_RED));
+                std::string text = "Not quite: you played " + last->playedLabel + ", the answer was " +
+                                   wanted + ".";
+                if (last->played && last->played->chord() == asked.chord) {
+                    text += " Right chord, but the lowest note should be " +
+                            ChordLogic::noteName(logic().chordNotes(asked.chord, asked.inversion).front()) +
+                            ".";
+                }
+                ImGui::TextWrapped("%s", text.c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+
+        if (q.state() == Quiz::State::ShowingAnswer) {
+            subTitleWrapped("Let go of all keys for the next question.");
+        } else if (q.state() == Quiz::State::WaitingForRelease) {
+            subTitleWrapped("Let go of all keys to start.");
+        } else {
+            subTitleWrapped("Play the chord shown above. All its notes must be held, with the right note lowest.");
+        }
+
+        ImGui::Spacing();
+        ImGui::Text("Score: %d / %d", q.correctCount(), static_cast<int>(q.answers().size()));
+        ImGui::BeginDisabled(q.state() == Quiz::State::ShowingAnswer);
+        if (ImGui::Button("Skip question")) {
+            q.skip();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        if (ImGui::Button("Stop quiz")) {
+            q.stop();
+        }
+        ImGui::EndChild();
+        return;
+    }
+
+    // Not running: settings and a start button.
+    subTitleWrapped("A short progression in one key, built like the learner's ideas. "
+                    "Play each chord with the right note at the bottom.");
+    ImGui::Spacing();
+
+    ImGui::SetNextItemWidth(160.0f);
+    ImGui::SliderInt("Questions", &quizLength, 3, 30);
+
+    std::vector<std::string> keyNames = { "Random key" };
+    for (int pc = 0; pc < 12; pc++) {
+        keyNames.push_back(KeyAnalysis::keyName(pc));
+    }
+    std::vector<const char*> keyItems;
+    for (const std::string& name : keyNames) {
+        keyItems.push_back(name.c_str());
+    }
+    ImGui::SetNextItemWidth(160.0f);
+    ImGui::Combo("Key", &quizKeyChoice, keyItems.data(), static_cast<int>(keyItems.size()));
+
+    ImGui::Checkbox("Include inversions", &quizInversions);
+
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Button, vec4(COLOR_ACCENT));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, vec4(COLOR_ACCENT));
+    ImGui::PushStyleColor(ImGuiCol_Text, vec4(COLOR_DARK_TEXT));
+    if (ImGui::Button(q.state() == Quiz::State::Finished ? "Start another quiz" : "Start quiz")) {
+        QuizSettings settings;
+        settings.length = quizLength;
+        settings.includeInversions = quizInversions;
+        settings.keyPc = quizKeyChoice - 1;
+        input.releaseMouseKeys();
+        q.start(settings);
+    }
+    ImGui::PopStyleColor(3);
+
+    ImGui::EndChild();
+}
+
+void UI::drawProgressBox(ImVec2 size) {
+    beginCard("ProgressBox", size, "YOUR PROGRESS", true);
+
+    if (progress.answers == 0) {
+        subTitleWrapped("Finish a quiz to start tracking which chords and inversions you know.");
+        ImGui::EndChild();
+        return;
+    }
+
+    auto percent = [](const AccuracyRow& row) {
+        return static_cast<int>(row.accuracy() * 100.0 + 0.5);
+    };
+
+    ImGui::Text("%d quizzes, %d of %d correct (%d%%)", progress.sessions, progress.correct,
+                progress.answers,
+                static_cast<int>(100.0 * progress.correct / std::max(1, progress.answers) + 0.5));
+    ImGui::Spacing();
+
+    // Accuracy bars, one per row.
+    auto drawRows = [&](const char* title, const std::vector<AccuracyRow>& rows) {
+        if (rows.empty()) {
+            return;
+        }
+        subTitle(title);
+        for (const AccuracyRow& row : rows) {
+            char overlay[96];
+            std::snprintf(overlay, sizeof(overlay), "%s  %d/%d (%d%%)", row.label.c_str(), row.correct,
+                          row.attempts, percent(row));
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram,
+                                  vec4(row.accuracy() >= 0.8 ? COLOR_GREEN
+                                       : row.accuracy() >= 0.5 ? COLOR_AMBER : COLOR_RED));
+            ImGui::ProgressBar(static_cast<float>(row.accuracy()), ImVec2(-FLT_MIN, 0.0f), overlay);
+            ImGui::PopStyleColor();
+        }
+        ImGui::Spacing();
+    };
+
+    if (ImGui::BeginTable("ProgressColumns", narrow ? 1 : 2)) {
+        ImGui::TableNextColumn();
+        drawRows("BY CHORD TYPE", progress.byChordType);
+        drawRows("BY INVERSION", progress.byInversion);
+        ImGui::TableNextColumn();
+        drawRows("MISSED MOST", progress.mostMissed);
+        if (!progress.recent.empty()) {
+            subTitle("RECENT QUIZZES");
+            for (const QuizSessionSummary& session : progress.recent) {
+                ImGui::Text("%s  %s  %d/%d", session.finishedAt.c_str(), session.keyName.c_str(),
+                            session.correct, session.questions);
+            }
+        }
+        ImGui::EndTable();
     }
 
     ImGui::EndChild();

@@ -1,6 +1,6 @@
 #include <gtest/gtest.h>
 
-#include "pianoKeyboard.hpp"
+#include "keyboard/pianoKeyboard.hpp"
 
 #include <set>
 #include <tuple>
@@ -84,6 +84,19 @@ TEST(NoteState, MidiChannelsMaintainIndependentOwnership) {
     EXPECT_EQ(eventValues(notes.setMidi(1, 60, 0)),
               (EventValues{{1, 60, 0}}));
     EXPECT_TRUE(notes.pressedKeys().empty());
+}
+
+TEST(NoteState, ReleasingMidiLetsGoOfKeyboardNotesButKeepsUiNotes) {
+    NoteState notes;
+    notes.setMidi(0, 60, 90);
+    notes.setMidi(2, 64, 90);
+    notes.setUi({67});
+    notes.setMidi(0, 67, 90);  // held by both the keyboard and the UI
+
+    // A disconnected keyboard must not leave notes hanging. G stays down
+    // because the UI still holds it, so it gets no note-off.
+    EXPECT_EQ(eventValues(notes.releaseMidi()), (EventValues{{0, 60, 0}, {2, 64, 0}}));
+    EXPECT_EQ(notes.pressedKeys(), (std::unordered_set<int>{67}));
 }
 
 } // namespace
